@@ -1865,9 +1865,25 @@ impl I18n {
 
     pub fn oauth_gdrive_setup_guide(&self) -> &'static str {
         if self.is_zh() {
-            "配置指引: 前往 Google Cloud Console 启用 Google Drive API → 创建「桌面应用 (Desktop app)」类型的 OAuth 客户端，在下方填入生成的 Client ID 与 Client Secret 后点击浏览器登录授权（本地回调 http://127.0.0.1）。"
+            "配置指引: 使用你自己的免费 Google Cloud「桌面应用 (Desktop app)」OAuth 客户端即可长期稳定连接（本地回调 http://127.0.0.1），无需付费审计。"
         } else {
-            "Setup Guide: In Google Cloud Console, enable Google Drive API → create an OAuth Client ID of type \"Desktop app\", enter both Client ID and Client Secret below, then click Authorize in Browser (loopback http://127.0.0.1)."
+            "Setup Guide: Connect using your own free personal Google Cloud \"Desktop app\" OAuth client (loopback http://127.0.0.1) — takes ~3 minutes with full Drive access."
+        }
+    }
+
+    pub fn oauth_gdrive_setup_guide_url(&self) -> &'static str {
+        if self.is_zh() {
+            "https://rustduck.eclosion.ai/google-drive-setup.html?lang=zh"
+        } else {
+            "https://rustduck.eclosion.ai/google-drive-setup.html?lang=en"
+        }
+    }
+
+    pub fn oauth_gdrive_setup_guide_link_label(&self) -> &'static str {
+        if self.is_zh() {
+            "3 分钟图文配置教程"
+        } else {
+            "3-Min Setup Guide"
         }
     }
 
@@ -2161,6 +2177,23 @@ mod tests {
         assert_eq!(en.cancel_connect_btn(), "Cancel");
         assert_eq!(zh.oauth_retry_btn(), "重新授权");
         assert_eq!(en.oauth_retry_btn(), "Retry OAuth");
+    }
+
+    #[test]
+    fn test_gdrive_setup_guide_link_and_url_i18n() {
+        let zh = I18n::new(AppLanguage::ZhCn);
+        let en = I18n::new(AppLanguage::EnUs);
+
+        assert_eq!(
+            zh.oauth_gdrive_setup_guide_url(),
+            "https://rustduck.eclosion.ai/google-drive-setup.html?lang=zh"
+        );
+        assert_eq!(
+            en.oauth_gdrive_setup_guide_url(),
+            "https://rustduck.eclosion.ai/google-drive-setup.html?lang=en"
+        );
+        assert!(zh.oauth_gdrive_setup_guide_link_label().contains("教程"));
+        assert!(en.oauth_gdrive_setup_guide_link_label().contains("Guide"));
     }
 
     #[test]

@@ -45,18 +45,16 @@ struct GDriveFileItem {
 }
 
 pub fn effective_gdrive_client_id(config: &GoogleDriveConfig) -> Option<String> {
-    resolve_oauth_credential(
-        Some(&config.client_id),
-        "RUSTDUCK_GDRIVE_CLIENT_ID",
-        option_env!("RUSTDUCK_GDRIVE_CLIENT_ID"),
-    )
+    // Official builds intentionally do NOT embed compile-time Google Drive OAuth credentials;
+    // users supply their own free personal Desktop OAuth Client ID in the UI or runtime env.
+    resolve_oauth_credential(Some(&config.client_id), "RUSTDUCK_GDRIVE_CLIENT_ID", None)
 }
 
 pub fn effective_gdrive_client_secret(config: &GoogleDriveConfig) -> Option<String> {
     resolve_oauth_credential(
         config.client_secret.as_deref(),
         "RUSTDUCK_GDRIVE_CLIENT_SECRET",
-        option_env!("RUSTDUCK_GDRIVE_CLIENT_SECRET"),
+        None,
     )
 }
 

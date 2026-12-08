@@ -67,7 +67,7 @@ Connection metadata and bookmarks live in clean JSON so you can back them up or 
 | **S3 Object Storage** | Built-in presets for **AWS S3**, **Alibaba Cloud OSS**, **Tencent Cloud COS**, **MinIO**, and any custom S3-compatible endpoint; Virtual-Hosted & Path-Style addressing; configurable default upload Canned ACL (`x-amz-acl`); automatic single-PUT & 8 MiB concurrent multipart upload |
 | **SMB (v2 / v3)** | Pure-Rust SMB2/3 client for Windows File Shares, Samba, and Synology / QNAP NAS |
 | **WebDAV** | Nextcloud, ownCloud, Synology WebDAV, and standard HTTP/HTTPS `PROPFIND` / `PUT` / `MKCOL` servers |
-| **Google Drive** | One-click browser OAuth 2.0 loopback login, built-in HTTP / HTTPS / SOCKS5 proxy support |
+| **Google Drive** | Browser OAuth 2.0 loopback login with your own free personal Google Cloud Desktop Client ID ([3-min setup guide](https://rustduck.eclosion.ai/google-drive-setup.html?lang=en)), built-in HTTP / HTTPS / SOCKS5 proxy support |
 | **OneDrive** | Microsoft Graph API v1.0 with browser OAuth 2.0 PKCE loopback login and proxy support |
 
 ---

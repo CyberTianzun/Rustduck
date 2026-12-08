@@ -1055,6 +1055,7 @@ fn render_gdrive_form_card(
     let is_oauth_pending = pending_op == Some(PendingConnOp::OAuth);
     let has_default = has_default_gdrive_oauth_credentials();
 
+    let guide_url = t.oauth_gdrive_setup_guide_url();
     let setup_hint = h_flex()
         .w_full()
         .p_2p5()
@@ -1070,11 +1071,28 @@ fn render_gdrive_form_card(
                 .text_color(accent_blue()),
         )
         .child(
-            div()
+            v_flex()
                 .flex_1()
-                .text_xs()
-                .text_color(text_muted())
-                .child(t.oauth_gdrive_setup_guide_with_default(has_default)),
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(text_muted())
+                        .child(t.oauth_gdrive_setup_guide_with_default(has_default)),
+                )
+                .child(
+                    h_flex().child(
+                        Button::new("open-gdrive-setup-guide-btn")
+                            .xsmall()
+                            .secondary()
+                            .icon(IconName::ExternalLink)
+                            .label(t.oauth_gdrive_setup_guide_link_label())
+                            .tooltip(guide_url)
+                            .on_click(cx.listener(move |_this, _ev, _window, _cx| {
+                                RustduckWorkspace::open_url_in_browser(guide_url);
+                            })),
+                    ),
+                ),
         )
         .into_any_element();
 

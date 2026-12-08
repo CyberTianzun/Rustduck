@@ -67,7 +67,7 @@
 | **S3 通用对象存储** | 内置 **阿里云 OSS**、**腾讯云 COS**、**AWS S3**、**MinIO** 及自定义 Endpoint 预设；支持 Virtual-Hosted 与 Path-Style 寻址；支持配置全局默认上传权限（Canned ACL / `x-amz-acl`）；按文件体积自动切换单次流式 PUT 与 8 MiB 并发分片上传 |
 | **SMB (v2 / v3)** | 纯 Rust 实现的 SMB2/3 客户端，轻松连接 Windows 共享文件夹、Samba 及群晖 / 威联通 NAS |
 | **WebDAV** | 支持 Nextcloud、ownCloud、群晖 WebDAV 及标准 HTTP/HTTPS `PROPFIND` / `PUT` / `MKCOL` 服务 |
-| **Google Drive** | 一键拉起系统浏览器完成 OAuth 2.0 本地回环授权，内置 HTTP / HTTPS / SOCKS5 代理配置 |
+| **Google Drive** | 使用个人免费 Google Cloud 桌面端 OAuth Client ID 完成浏览器本地回环授权（[3 分钟图文配置教程](https://rustduck.eclosion.ai/google-drive-setup.html?lang=zh)），内置 HTTP / HTTPS / SOCKS5 代理配置 |
 | **OneDrive** | 基于 Microsoft Graph API v1.0，支持浏览器 OAuth 2.0 PKCE 授权与代理配置 |
 
 ---
