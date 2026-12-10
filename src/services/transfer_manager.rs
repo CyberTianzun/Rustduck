@@ -697,19 +697,15 @@ impl TransferManager {
             r = source_backend.download_stream(&entry.path, &mut file, progress_cb, dl_cancel) => r,
         };
 
-        let res = match res {
-            Ok(()) if cancel_token.is_cancelled() => Err(anyhow::anyhow!("Transfer cancelled")),
-            Ok(()) => file.flush().await.map_err(anyhow::Error::from),
-            Err(e) => Err(e),
-        };
-
-        // Close handle before attempting removal on Windows.
+        // Always drain any in-flight tokio::fs::File State::Busy blocking write before
+        // dropping the handle so Windows DeleteFileW never races an open background HANDLE.
+        let flush_res = file.flush().await;
         drop(file);
 
-        let res = if res.is_ok() && cancel_token.is_cancelled() {
-            Err(anyhow::anyhow!("Transfer cancelled"))
-        } else {
-            res
+        let res = match res {
+            Ok(()) if cancel_token.is_cancelled() => Err(anyhow::anyhow!("Transfer cancelled")),
+            Ok(()) => flush_res.map_err(anyhow::Error::from),
+            Err(e) => Err(e),
         };
 
         if let Err(err) = res {
@@ -1674,5 +1670,156 @@ mod tests {
             .find(|t| t.id == cancelled_id)
             .unwrap();
         assert_eq!(final_task.status, TransferStatus::Cancelled);
+    }
+
+    struct UnflushedStreamingBackend {
+        fail_after_write: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for UnflushedStreamingBackend {
+        fn protocol_name(&self) -> &'static str {
+            "UnflushedMock"
+        }
+        async fn connect_and_verify(&self) -> anyhow::Result<String> {
+            Ok("/".to_string())
+        }
+        async fn list_dir(&self, _path: &str) -> anyhow::Result<Vec<crate::models::FileEntry>> {
+            Ok(vec![])
+        }
+        async fn create_dir(&self, _path: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn rename(&self, _from: &str, _to: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn remove(&self, _path: &str, _is_dir: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn download_stream(
+            &self,
+            _remote_path: &str,
+            writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+            progress: crate::storage::ProgressCallback,
+            cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            use tokio::io::AsyncWriteExt;
+            // Intentionally write a large buffer WITHOUT calling writer.flush() so
+            // tokio::fs::File remains in State::Busy across error/cancellation.
+            let payload = vec![0xEFu8; 512 * 1024];
+            writer.write_all(&payload).await?;
+            progress(payload.len() as u64);
+            if self.fail_after_write {
+                return Err(anyhow::anyhow!("abrupt disconnect before flush"));
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled before flush")),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => Ok(()),
+            }
+        }
+        async fn upload_stream(
+            &self,
+            _reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+            _total_size: Option<u64>,
+            _remote_path: &str,
+            _progress: crate::storage::ProgressCallback,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_download_entry_to_local_path_removes_partial_file_without_backend_flush() {
+        let dst_dir = tempfile::tempdir().unwrap();
+        let mgr = TransferManager::new(2);
+
+        // 1. Failure path without flush across repeated runs to catch State::Busy handle races.
+        let fail_backend: Arc<dyn StorageBackend> = Arc::new(UnflushedStreamingBackend {
+            fail_after_write: true,
+        });
+        for i in 0..10 {
+            let target_file = dst_dir.path().join(format!("unflushed_fail_{i}.bin"));
+            let entry = crate::models::FileEntry {
+                name: format!("unflushed_fail_{i}.bin"),
+                path: "/unflushed_fail".into(),
+                kind: crate::models::FileKind::File,
+                size: 512 * 1024,
+                modified_unix: None,
+                permissions: None,
+            };
+            let err = mgr
+                .download_entry_to_local_path(
+                    fail_backend.clone(),
+                    entry,
+                    &target_file,
+                    "Finder".into(),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("abrupt disconnect before flush"));
+            assert!(
+                !target_file.exists(),
+                "partial file {target_file:?} must not remain on disk after unflushed failure"
+            );
+            // Verify no Windows delete-pending HANDLE remains open by recreating & removing immediately.
+            std::fs::File::create(&target_file)
+                .expect("target path must be immediately reusable after failure cleanup");
+            std::fs::remove_file(&target_file).unwrap();
+        }
+
+        // 2. Cancellation path without flush.
+        let cancel_backend: Arc<dyn StorageBackend> = Arc::new(UnflushedStreamingBackend {
+            fail_after_write: false,
+        });
+        for i in 0..5 {
+            let file_name = format!("unflushed_cancel_{i}.bin");
+            let target_file = dst_dir.path().join(&file_name);
+            let mgr_cancel = mgr.clone();
+            let cancel_backend_clone = cancel_backend.clone();
+            let target_clone = target_file.clone();
+            let file_name_clone = file_name.clone();
+            let handle = tokio::spawn(async move {
+                let entry = crate::models::FileEntry {
+                    name: file_name_clone,
+                    path: "/unflushed_cancel".into(),
+                    kind: crate::models::FileKind::File,
+                    size: 512 * 1024,
+                    modified_unix: None,
+                    permissions: None,
+                };
+                mgr_cancel
+                    .download_entry_to_local_path(
+                        cancel_backend_clone,
+                        entry,
+                        &target_clone,
+                        "Finder".into(),
+                    )
+                    .await
+            });
+
+            let mut task_id = None;
+            for _ in 0..50 {
+                if let Some(t) = mgr
+                    .snapshot()
+                    .into_iter()
+                    .find(|t| t.file_name == file_name && t.transferred_bytes == 512 * 1024)
+                {
+                    task_id = Some(t.id);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let task_id = task_id.expect("unflushed cancel task should report written bytes");
+            mgr.cancel(task_id);
+            assert!(handle.await.unwrap().is_err());
+            assert!(
+                !target_file.exists(),
+                "partial file {target_file:?} must not remain on disk after unflushed cancel"
+            );
+            std::fs::File::create(&target_file)
+                .expect("target path must be immediately reusable after cancel cleanup");
+            std::fs::remove_file(&target_file).unwrap();
+        }
     }
 }
