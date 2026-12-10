@@ -311,10 +311,11 @@ fn render_transfer_task_row(
                         .child(status_text),
                 )
                 .when(
-                    matches!(
-                        task.status,
-                        TransferStatus::InProgress | TransferStatus::Queued
-                    ),
+                    task.can_pause_resume
+                        && matches!(
+                            task.status,
+                            TransferStatus::InProgress | TransferStatus::Queued
+                        ),
                     |row| {
                         row.child(
                             Button::new(("pause-task", idx))
@@ -331,10 +332,11 @@ fn render_transfer_task_row(
                     },
                 )
                 .when(
-                    matches!(
-                        task.status,
-                        TransferStatus::Paused | TransferStatus::Failed(_)
-                    ),
+                    task.can_pause_resume
+                        && matches!(
+                            task.status,
+                            TransferStatus::Paused | TransferStatus::Failed(_)
+                        ),
                     |row| {
                         row.child(
                             Button::new(("resume-task", idx))

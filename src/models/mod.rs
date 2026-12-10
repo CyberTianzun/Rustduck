@@ -443,6 +443,10 @@ pub enum TransferStatus {
     Cancelled,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferTask {
     pub id: Uuid,
@@ -454,6 +458,8 @@ pub struct TransferTask {
     pub transferred_bytes: u64,
     pub speed_bytes_per_sec: u64,
     pub status: TransferStatus,
+    #[serde(default = "default_true")]
+    pub can_pause_resume: bool,
 }
 
 impl TransferTask {
@@ -613,5 +619,15 @@ mod tests {
         let json = serde_json::to_string(&gdrive).unwrap();
         let roundtrip: ProtocolConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip, gdrive);
+    }
+
+    #[test]
+    fn test_transfer_task_can_pause_resume_defaults_true_in_serde() {
+        let legacy_json = format!(
+            r#"{{"id":"{}","file_name":"a.txt","source_path":"/a.txt","dest_path":"/b.txt","direction":"Download","total_bytes":10,"transferred_bytes":5,"speed_bytes_per_sec":2,"status":"InProgress"}}"#,
+            Uuid::new_v4()
+        );
+        let parsed: TransferTask = serde_json::from_str(&legacy_json).unwrap();
+        assert!(parsed.can_pause_resume);
     }
 }

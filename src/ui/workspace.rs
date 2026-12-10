@@ -4262,6 +4262,7 @@ mod tests {
                 transferred_bytes: 100,
                 speed_bytes_per_sec: 0,
                 status: TransferStatus::Completed,
+                can_pause_resume: true,
             },
             TransferTask {
                 id: id2,
@@ -4273,6 +4274,7 @@ mod tests {
                 transferred_bytes: 50,
                 speed_bytes_per_sec: 10,
                 status: TransferStatus::InProgress,
+                can_pause_resume: true,
             },
         ];
 
