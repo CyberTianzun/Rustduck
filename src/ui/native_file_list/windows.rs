@@ -13,9 +13,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::ptr::null;
-#[cfg(test)]
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -48,16 +46,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_CONTROL, VK_DELETE,
     VK_ESCAPE, VK_F2, VK_RETURN,
 };
-#[cfg(test)]
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
-    RemoveWindowSubclass, SHFILEINFOW, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
-    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SetWindowSubclass,
-};
-#[cfg(test)]
-use windows::Win32::UI::Shell::{
-    ILFindLastID, ILFree, IShellFolder, SHBindToObject, SHBindToParent, SHParseDisplayName,
+    ILFindLastID, ILFree, IShellFolder, RemoveWindowSubclass, SHBindToObject, SHBindToParent,
+    SHFILEINFOW, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+    SHParseDisplayName, SetWindowSubclass,
 };
 #[cfg(test)]
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1683,23 +1677,20 @@ unsafe fn start_pane_drag(ctx: &SubclassContext, lv_hwnd: HWND, is_local: bool, 
     }
 }
 
-#[cfg(test)]
-struct PidlListGuard(Vec<*mut ITEMIDLIST>);
+pub(super) struct PidlListGuard(pub(super) Vec<*mut ITEMIDLIST>);
 
-#[cfg(test)]
 impl PidlListGuard {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(Vec::new())
     }
 
-    fn push(&mut self, pidl: *mut ITEMIDLIST) {
+    pub(super) fn push(&mut self, pidl: *mut ITEMIDLIST) {
         if !pidl.is_null() {
             self.0.push(pidl);
         }
     }
 }
 
-#[cfg(test)]
 impl Drop for PidlListGuard {
     fn drop(&mut self) {
         unsafe {
@@ -1837,8 +1828,7 @@ unsafe fn show_pane_context_menu(
     }
 }
 
-#[cfg(test)]
-unsafe fn resolve_shell_menu_pidls(
+pub(super) unsafe fn resolve_shell_menu_pidls(
     parent_dir: &str,
     selected_paths: &[String],
 ) -> anyhow::Result<(IShellFolder, Vec<*const ITEMIDLIST>, PidlListGuard)> {

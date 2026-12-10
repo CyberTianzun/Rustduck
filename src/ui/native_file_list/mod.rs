@@ -3,6 +3,8 @@ pub mod fallback;
 pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
+#[cfg(target_os = "windows")]
+pub mod windows_dnd;
 
 use crate::i18n::I18n;
 use crate::models::{FileEntry, FileKind, ProtocolKind, format_bytes};
