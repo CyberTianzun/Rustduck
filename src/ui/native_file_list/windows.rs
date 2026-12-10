@@ -1,8 +1,12 @@
+use super::windows_dnd::{
+    PaneDropTarget, attach_system_drag_image, build_local_shell_data_object,
+    build_remote_data_object,
+};
 use super::{
     CopyUrlMenuEntry, CopyUrlMenuSpec, NativeContextMenuAction, NativeEventSink, NativePaneEvent,
     NativePaneSnapshot, NativeRowViewModel, RemoteDragContext, build_copy_url_menu_spec,
-    map_row_index_to_entry, resolve_drop_destination_dir, resolve_inline_rename_entry,
-    resolve_selected_entries, should_commit_inline_rename,
+    map_row_index_to_entry, resolve_inline_rename_entry, resolve_selected_entries,
+    should_commit_inline_rename,
 };
 use crate::i18n::i18n;
 use crate::models::{FileEntry, ProtocolKind};
@@ -18,20 +22,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateFontIndirectW, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FillRect, HFONT, HGDIOBJ,
-    InvalidateRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    CreateFontIndirectW, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FillRect, HFONT, HGDIOBJ, InvalidateRect,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, RevokeDragDrop};
+use windows::Win32::System::Ole::{
+    DROPEFFECT_COPY, IDropSource, IDropTarget, OleInitialize, OleUninitialize, RegisterDragDrop,
+    RevokeDragDrop,
+};
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT,
     CDRF_SKIPDEFAULT, HDF_LEFT, HDF_RIGHT, HDF_SORTDOWN, HDF_SORTUP, HDF_STRING, HDI_FORMAT,
     HDITEMW, HDM_GETITEMW, HDM_SETITEMW, HEADER_CONTROL_FORMAT_FLAGS, ICC_LISTVIEW_CLASSES,
     INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT,
-    LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVIS_SELECTED,
-    LVITEMW, LVM_EDITLABELW, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETNEXTITEM, LVM_HITTEST,
+    LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVIS_SELECTED, LVITEMW,
+    LVM_EDITLABELW, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
     LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETBKCOLOR, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
     LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVN_BEGINDRAG, LVN_BEGINLABELEDITW, LVN_COLUMNCLICK,
@@ -43,15 +50,14 @@ use windows::Win32::UI::Controls::{
     WC_LISTVIEWW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_ESCAPE, VK_F2, VK_RETURN,
+    GetKeyState, ReleaseCapture, SetFocus, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE,
+    VK_F2, VK_RETURN,
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
-    ILFindLastID, ILFree, IShellFolder, RemoveWindowSubclass, SHBindToObject, SHBindToParent,
-    SHFILEINFOW, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
-    SHParseDisplayName, SetWindowSubclass,
+    DefSubclassProc, ILFindLastID, ILFree, IShellFolder, RemoveWindowSubclass, SHBindToObject,
+    SHBindToParent, SHDoDragDrop, SHFILEINFOW, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHParseDisplayName, SetWindowSubclass,
 };
 #[cfg(test)]
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -59,14 +65,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GWL_STYLE,
-    GetClientRect, GetCursorPos, GetWindowLongW, HMENU, IDC_ARROW, IDC_HAND, LoadCursorW,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, NONCLIENTMETRICSW, PostMessageW,
-    SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DROPFILES,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NOTIFY, WM_NULL,
-    WM_RBUTTONDOWN, WM_SETFONT, WS_CHILD, WS_CLIPCHILDREN, WS_TABSTOP,
+    GetClientRect, GetCursorPos, GetWindowLongW, HMENU, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, NONCLIENTMETRICSW, PostMessageW, SPI_GETNONCLIENTMETRICS, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NOTIFY, WM_NULL, WM_RBUTTONDOWN, WM_SETFONT, WS_CHILD,
+    WS_CLIPCHILDREN, WS_TABSTOP,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -220,23 +225,22 @@ impl ShellIconCache {
     }
 }
 
-struct PaneControlState {
+pub(super) struct PaneControlState {
     hwnd: isize,
     visible: bool,
     bounds_px: (i32, i32, i32, i32),
     is_dark: Option<bool>,
     tab_idx: usize,
     entries_revision: u64,
-    remote_protocol: Option<ProtocolKind>,
-    #[allow(dead_code)]
+    pub(super) remote_protocol: Option<ProtocolKind>,
     remote_drag_ctx: Option<RemoteDragContext>,
-    current_path: String,
-    has_parent: bool,
+    pub(super) current_path: String,
+    pub(super) has_parent: bool,
     sort_col: SortColumn,
     sort_ascending: bool,
     header_labels: (String, String, String),
     rows: Arc<Vec<NativeRowViewModel>>,
-    entries: Arc<Vec<FileEntry>>,
+    pub(super) entries: Arc<Vec<FileEntry>>,
     selected_paths: Vec<String>,
     editing_original_path: Option<String>,
 }
@@ -274,26 +278,21 @@ impl PaneControlState {
     }
 }
 
-struct ActivePaneDrag {
-    from_local: bool,
-    source_paths: Vec<String>,
-}
-
-struct HostInner {
+pub(super) struct HostInner {
     parent_hwnd: isize,
     subclass_ctx_ptr: usize,
     ui_font: isize,
     icon_cache: ShellIconCache,
-    left: PaneControlState,
-    right: PaneControlState,
-    events: NativeEventSink,
-    active_pane_drag: Option<ActivePaneDrag>,
+    pub(super) left: PaneControlState,
+    pub(super) right: PaneControlState,
+    pub(super) events: NativeEventSink,
 }
 
 pub struct PlatformHost {
     state: Arc<Mutex<HostInner>>,
     suppress_selection_events: Arc<AtomicBool>,
     in_context_menu: Arc<AtomicBool>,
+    in_drag_loop: Arc<AtomicBool>,
     ole_initialized: bool,
 }
 
@@ -305,6 +304,7 @@ impl Default for PlatformHost {
 
 impl Drop for PlatformHost {
     fn drop(&mut self) {
+        self.teardown();
         if self.ole_initialized {
             unsafe {
                 OleUninitialize();
@@ -333,13 +333,13 @@ impl PlatformHost {
             left: PaneControlState::new(),
             right: PaneControlState::new(),
             events: NativeEventSink::default(),
-            active_pane_drag: None,
         };
 
         Self {
             state: Arc::new(Mutex::new(inner)),
             suppress_selection_events: Arc::new(AtomicBool::new(false)),
             in_context_menu: Arc::new(AtomicBool::new(false)),
+            in_drag_loop: Arc::new(AtomicBool::new(false)),
             ole_initialized,
         }
     }
@@ -363,7 +363,9 @@ impl PlatformHost {
         parent_hwnd_val: isize,
         snapshot: &NativePaneSnapshot,
     ) {
-        if self.in_context_menu.load(Ordering::SeqCst) {
+        if self.in_context_menu.load(Ordering::SeqCst)
+            || self.in_drag_loop.load(Ordering::SeqCst)
+        {
             return;
         }
         self.ensure_controls_created(parent_hwnd_val);
@@ -612,8 +614,8 @@ impl PlatformHost {
             if (style & WS_CLIPCHILDREN.0) == 0 {
                 SetWindowLongW(parent_hwnd, GWL_STYLE, (style | WS_CLIPCHILDREN.0) as i32);
             }
-            // Revoke GPUI's default OLE IDropTarget on parent_hwnd so WM_DROPFILES (DragAcceptFiles)
-            // reaches the native child ListViews when dragging from Windows Explorer.
+            // Revoke GPUI's default OLE IDropTarget on parent_hwnd so the native child
+            // SysListView32 PaneDropTargets handle OLE drag-and-drop directly.
             let _ = RevokeDragDrop(parent_hwnd);
         }
 
@@ -621,6 +623,7 @@ impl PlatformHost {
             state: Arc::downgrade(&self.state),
             suppress_selection: Arc::clone(&self.suppress_selection_events),
             in_context_menu: Arc::clone(&self.in_context_menu),
+            in_drag_loop: Arc::clone(&self.in_drag_loop),
         }));
 
         unsafe {
@@ -633,8 +636,9 @@ impl PlatformHost {
         }
 
         let font = HFONT(font_val as *mut c_void);
-        let left_hwnd = create_single_listview(parent_hwnd, LEFT_LISTVIEW_ID, font, ctx_ptr);
-        let right_hwnd = create_single_listview(parent_hwnd, RIGHT_LISTVIEW_ID, font, ctx_ptr);
+        let left_hwnd = create_single_listview(parent_hwnd, LEFT_LISTVIEW_ID, true, font, ctx_ptr);
+        let right_hwnd =
+            create_single_listview(parent_hwnd, RIGHT_LISTVIEW_ID, false, font, ctx_ptr);
 
         let mut guard = self.state.lock().unwrap();
         guard.parent_hwnd = parent_hwnd_val;
@@ -642,6 +646,12 @@ impl PlatformHost {
         guard.left.hwnd = left_hwnd.0 as isize;
         guard.right.hwnd = right_hwnd.0 as isize;
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REGISTERED_DROP_TARGETS: std::cell::RefCell<HashMap<isize, IDropTarget>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 unsafe fn teardown_win32_controls(
@@ -653,7 +663,12 @@ unsafe fn teardown_win32_controls(
     unsafe {
         for child_val in [left_hwnd_val, right_hwnd_val] {
             if child_val != 0 {
+                #[cfg(test)]
+                REGISTERED_DROP_TARGETS.with(|map| {
+                    map.borrow_mut().remove(&child_val);
+                });
                 let child = HWND(child_val as *mut c_void);
+                let _ = RevokeDragDrop(child);
                 let _ = RemoveWindowSubclass(child, Some(child_subclass_proc), CHILD_SUBCLASS_ID);
                 let _ = DestroyWindow(child);
             }
@@ -693,6 +708,7 @@ struct SubclassContext {
     state: Weak<Mutex<HostInner>>,
     suppress_selection: Arc<AtomicBool>,
     in_context_menu: Arc<AtomicBool>,
+    in_drag_loop: Arc<AtomicBool>,
 }
 
 fn create_message_font() -> isize {
@@ -720,6 +736,7 @@ fn create_message_font() -> isize {
 fn create_single_listview(
     parent_hwnd: HWND,
     control_id: usize,
+    is_local: bool,
     font: HFONT,
     ctx_ptr: *mut SubclassContext,
 ) -> HWND {
@@ -767,7 +784,14 @@ fn create_single_listview(
         );
 
         insert_initial_columns(hwnd);
-        DragAcceptFiles(hwnd, true);
+        let state_weak = (*ctx_ptr).state.clone();
+        let dt: IDropTarget = PaneDropTarget::new(hwnd.0 as isize, is_local, state_weak).into();
+        if RegisterDragDrop(hwnd, &dt).is_ok() {
+            #[cfg(test)]
+            REGISTERED_DROP_TARGETS.with(|map| {
+                map.borrow_mut().insert(hwnd.0 as isize, dt.clone());
+            });
+        }
         let _ = SetWindowSubclass(
             hwnd,
             Some(child_subclass_proc),
@@ -1317,7 +1341,7 @@ unsafe fn handle_listview_notify(
 
             LVN_BEGINDRAG => {
                 let nmlv = &*(lparam.0 as *const NMLISTVIEW);
-                start_pane_drag(ctx, lv_hwnd, is_local, nmlv.iItem);
+                start_pane_drag(ctx, lv_hwnd, is_local, nmlv);
                 Some(LRESULT(0))
             }
 
@@ -1359,11 +1383,6 @@ unsafe extern "system" fn child_subclass_proc(
                             }
                         }
                     }
-                    WM_DROPFILES => {
-                        let hdrop = HDROP(wparam.0 as *mut c_void);
-                        handle_wm_dropfiles(&state, hwnd, is_local, hdrop);
-                        return LRESULT(0);
-                    }
                     WM_CONTEXTMENU => {
                         let x = (lparam.0 & 0xFFFF) as i16 as i32;
                         let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1382,49 +1401,15 @@ unsafe extern "system" fn child_subclass_proc(
                         }
                     }
                     WM_APP_SHOW_CONTEXT_MENU => {
-                        if ctx.in_context_menu.swap(true, Ordering::SeqCst) {
+                        let Some(_menu_guard) = AtomicFlagGuard::acquire(&ctx.in_context_menu) else {
                             return LRESULT(0);
-                        }
+                        };
                         let _ = ReleaseCapture();
                         let x = (lparam.0 & 0xFFFF) as i16 as i32;
                         let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                         let menu_is_local = wparam.0 != 0;
                         show_pane_context_menu(ctx, hwnd, menu_is_local, POINT { x, y });
-                        ctx.in_context_menu.store(false, Ordering::SeqCst);
                         return LRESULT(0);
-                    }
-                    WM_MOUSEMOVE => {
-                        let has_drag = state.lock().unwrap().active_pane_drag.is_some();
-                        if has_drag {
-                            if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
-                                SetCursor(Some(cursor));
-                            }
-                            return LRESULT(0);
-                        }
-                    }
-                    WM_LBUTTONUP => {
-                        let drag_opt = state.lock().unwrap().active_pane_drag.take();
-                        if let Some(drag) = drag_opt {
-                            let _ = ReleaseCapture();
-                            if let Ok(cursor) = LoadCursorW(None, IDC_ARROW) {
-                                SetCursor(Some(cursor));
-                            }
-                            let mut drop_screen_pt = POINT {
-                                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-                            };
-                            let _ = ClientToScreen(hwnd, &mut drop_screen_pt);
-                            finish_pane_drag(
-                                &state,
-                                drag.from_local,
-                                drag.source_paths,
-                                drop_screen_pt,
-                            );
-                            return LRESULT(0);
-                        }
-                    }
-                    WM_CAPTURECHANGED => {
-                        state.lock().unwrap().active_pane_drag = None;
                     }
                     _ => {}
                 }
@@ -1579,101 +1564,205 @@ unsafe fn handle_header_custom_draw(
     }
 }
 
-unsafe fn handle_wm_dropfiles(
-    state: &Arc<Mutex<HostInner>>,
-    lv_hwnd: HWND,
-    target_is_local: bool,
-    hdrop: HDROP,
-) {
-    unsafe {
-        let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-        let mut dropped_paths = Vec::new();
-        for i in 0..count {
-            let len = DragQueryFileW(hdrop, i, None) as usize;
-            if len > 0 {
-                let mut buf = vec![0u16; len + 1];
-                let written = DragQueryFileW(hdrop, i, Some(&mut buf)) as usize;
-                let path = String::from_utf16_lossy(&buf[..written]);
-                if !path.is_empty() {
-                    dropped_paths.push(path);
-                }
-            }
-        }
+struct AtomicFlagGuard<'a> {
+    flag: &'a AtomicBool,
+}
 
-        let mut pt = POINT::default();
-        let _ = DragQueryPoint(hdrop, &mut pt);
-        DragFinish(hdrop);
-
-        if dropped_paths.is_empty() {
-            return;
-        }
-
-        let mut hti = LVHITTESTINFO {
-            pt,
-            ..Default::default()
-        };
-        let hit_row = send_msg(lv_hwnd, LVM_HITTEST, 0, &mut hti as *mut _ as isize).0;
-
-        let mut guard = state.lock().unwrap();
-        let pane = if target_is_local {
-            &guard.left
-        } else {
-            &guard.right
-        };
-        let hovered_entry = if hit_row >= 0 {
-            match map_row_index_to_entry(hit_row as usize, pane.has_parent, &pane.entries) {
-                Some(Ok(e)) => Some(e),
-                _ => None,
-            }
-        } else {
+impl<'a> AtomicFlagGuard<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Option<Self> {
+        if flag.swap(true, Ordering::SeqCst) {
             None
-        };
-        let dest_dir =
-            resolve_drop_destination_dir(&pane.current_path, hovered_entry, target_is_local);
-
-        guard.events.push(NativePaneEvent::FilesDropped {
-            target_is_local,
-            source_paths: dropped_paths,
-            target_dir_override: Some(dest_dir),
-        });
+        } else {
+            Some(Self { flag })
+        }
     }
 }
 
-unsafe fn start_pane_drag(ctx: &SubclassContext, lv_hwnd: HWND, is_local: bool, dragged_row: i32) {
-    unsafe {
-        let Some(state) = ctx.state.upgrade() else {
-            return;
-        };
-        let (current_path, rows, has_parent, entries) = {
-            let guard = state.lock().unwrap();
-            let pane = if is_local { &guard.left } else { &guard.right };
-            (
-                pane.current_path.clone(),
-                Arc::clone(&pane.rows),
-                pane.has_parent,
-                Arc::clone(&pane.entries),
+impl Drop for AtomicFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+struct PreparedDrag {
+    current_path: String,
+    source_paths: Vec<String>,
+    selected_entries: Vec<FileEntry>,
+    remote_drag_ctx: Option<RemoteDragContext>,
+    sys_image_list: isize,
+    primary_icon_idx: i32,
+    primary_label: String,
+    ui_font: isize,
+}
+
+unsafe fn prepare_pane_drag(
+    state: &Arc<Mutex<HostInner>>,
+    suppress_selection: &AtomicBool,
+    lv_hwnd: HWND,
+    is_local: bool,
+    dragged_row: i32,
+) -> Option<PreparedDrag> {
+    let (current_path, rows, has_parent, entries, remote_drag_ctx, sys_image_list, ui_font) = {
+        let guard = state.lock().unwrap();
+        let pane = if is_local { &guard.left } else { &guard.right };
+        (
+            pane.current_path.clone(),
+            Arc::clone(&pane.rows),
+            pane.has_parent,
+            Arc::clone(&pane.entries),
+            pane.remote_drag_ctx.clone(),
+            guard.icon_cache.sys_image_list,
+            guard.ui_font,
+        )
+    };
+
+    if is_local && current_path.trim() == "/" {
+        return None;
+    }
+
+    let selected_paths = collect_selected_paths_from_hwnd(lv_hwnd, &rows);
+    let source_paths =
+        resolve_drag_source_paths(&selected_paths, dragged_row, has_parent, &entries);
+    if source_paths.is_empty() {
+        return None;
+    }
+
+    // If the drag began on a valid unselected row, select solely that row so SysListView32's
+    // visual drag selection matches `source_paths` without intermediate LVN_ITEMCHANGED chatter.
+    if dragged_row >= 0 {
+        let is_dragged_selected = (unsafe {
+            send_msg(
+                lv_hwnd,
+                LVM_GETITEMSTATE,
+                dragged_row as usize,
+                LVIS_SELECTED.0 as isize,
             )
-        };
-
-        if is_local && current_path.trim() == "/" {
-            return;
+            .0 as u32
+        } & LVIS_SELECTED.0)
+            != 0;
+        if !is_dragged_selected {
+            let sel_set: HashSet<&str> = source_paths.iter().map(String::as_str).collect();
+            {
+                struct RestoreFlag<'a>(&'a AtomicBool, bool);
+                impl Drop for RestoreFlag<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(self.1, Ordering::SeqCst);
+                    }
+                }
+                let prev = suppress_selection.swap(true, Ordering::SeqCst);
+                let _restore = RestoreFlag(suppress_selection, prev);
+                sync_listview_selection(lv_hwnd, &rows, &sel_set);
+            }
+            let mut guard = state.lock().unwrap();
+            let pane = if is_local {
+                &mut guard.left
+            } else {
+                &mut guard.right
+            };
+            if pane.selected_paths != source_paths {
+                pane.selected_paths = source_paths.clone();
+                guard.events.push(NativePaneEvent::SelectionChanged {
+                    is_local,
+                    selected_paths: source_paths.clone(),
+                });
+            }
         }
+    }
 
-        let selected_paths = collect_selected_paths_from_hwnd(lv_hwnd, &rows);
-        let source_paths =
-            resolve_drag_source_paths(&selected_paths, dragged_row, has_parent, &entries);
-        if source_paths.is_empty() {
-            return;
-        }
+    let selected_entries: Vec<FileEntry> = resolve_selected_entries(&source_paths, &entries)
+        .into_iter()
+        .cloned()
+        .collect();
+    if !is_local && selected_entries.is_empty() {
+        return None;
+    }
 
-        state.lock().unwrap().active_pane_drag = Some(ActivePaneDrag {
-            from_local: is_local,
-            source_paths,
-        });
-        SetCapture(lv_hwnd);
-        if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
-            SetCursor(Some(cursor));
+    let primary_row = if dragged_row >= 0 {
+        rows.get(dragged_row as usize)
+    } else {
+        rows.iter().find(|r| r.path == source_paths[0])
+    };
+    let primary_label = primary_row
+        .map(|r| r.name.clone())
+        .or_else(|| selected_entries.first().map(|e| e.name.clone()))
+        .unwrap_or_default();
+    let primary_icon_idx = if let Some(row) = primary_row {
+        let is_drive_or_bucket = row.is_bucket || (row.is_dir && row.name.ends_with(':'));
+        let mut guard = state.lock().unwrap();
+        guard.icon_cache.icon_index_for(
+            row.is_dir,
+            is_drive_or_bucket,
+            row.is_parent_row,
+            &row.extension,
+        )
+    } else {
+        -1
+    };
+
+    Some(PreparedDrag {
+        current_path,
+        source_paths,
+        selected_entries,
+        remote_drag_ctx,
+        sys_image_list,
+        primary_icon_idx,
+        primary_label,
+        ui_font,
+    })
+}
+
+unsafe fn start_pane_drag(
+    ctx: &SubclassContext,
+    lv_hwnd: HWND,
+    is_local: bool,
+    nmlv: &NMLISTVIEW,
+) {
+    let Some(_drag_guard) = AtomicFlagGuard::acquire(&ctx.in_drag_loop) else {
+        return;
+    };
+    let Some(state) = ctx.state.upgrade() else {
+        return;
+    };
+    let Some(prepared) = (unsafe {
+        prepare_pane_drag(
+            &state,
+            &ctx.suppress_selection,
+            lv_hwnd,
+            is_local,
+            nmlv.iItem,
+        )
+    }) else {
+        return;
+    };
+
+    let data_obj = if is_local {
+        match unsafe {
+            build_local_shell_data_object(&prepared.current_path, &prepared.source_paths)
+        } {
+            Ok(obj) => obj,
+            Err(_) => return,
         }
+    } else {
+        build_remote_data_object(prepared.selected_entries, prepared.remote_drag_ctx)
+    };
+
+    unsafe {
+        attach_system_drag_image(
+            lv_hwnd,
+            nmlv.ptAction,
+            &data_obj,
+            prepared.sys_image_list,
+            prepared.primary_icon_idx,
+            &prepared.primary_label,
+            prepared.source_paths.len(),
+            prepared.ui_font,
+        );
+        let _ = SHDoDragDrop(
+            Some(lv_hwnd),
+            &data_obj,
+            None::<&IDropSource>,
+            DROPEFFECT_COPY,
+        );
     }
 }
 
@@ -1700,75 +1789,6 @@ impl Drop for PidlListGuard {
                 }
             }
         }
-    }
-}
-
-unsafe fn finish_pane_drag(
-    state: &Arc<Mutex<HostInner>>,
-    from_local: bool,
-    source_paths: Vec<String>,
-    screen_pt: POINT,
-) {
-    unsafe {
-        let target_is_local = !from_local;
-        let (target_hwnd, target_visible) = {
-            let guard = state.lock().unwrap();
-            let pane = if target_is_local {
-                &guard.left
-            } else {
-                &guard.right
-            };
-            (HWND(pane.hwnd as *mut c_void), pane.visible)
-        };
-        if target_hwnd.0.is_null() || !target_visible {
-            return;
-        }
-
-        let mut client_pt = screen_pt;
-        let _ = ScreenToClient(target_hwnd, &mut client_pt);
-        let mut client_rc = RECT::default();
-        if GetClientRect(target_hwnd, &mut client_rc).is_err() {
-            return;
-        }
-        if client_pt.x < client_rc.left
-            || client_pt.x >= client_rc.right
-            || client_pt.y < client_rc.top
-            || client_pt.y >= client_rc.bottom
-        {
-            return;
-        }
-
-        let mut hti = LVHITTESTINFO {
-            pt: client_pt,
-            ..Default::default()
-        };
-        let hit_row = send_msg(target_hwnd, LVM_HITTEST, 0, &mut hti as *mut _ as isize).0;
-
-        let mut guard = state.lock().unwrap();
-        let pane = if target_is_local {
-            &guard.left
-        } else {
-            &guard.right
-        };
-        let hovered_entry = if hit_row >= 0 {
-            match map_row_index_to_entry(hit_row as usize, pane.has_parent, &pane.entries) {
-                Some(Ok(e)) => Some(e),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let dest_dir =
-            resolve_drop_destination_dir(&pane.current_path, hovered_entry, target_is_local);
-        if target_is_local && dest_dir.trim() == "/" {
-            return;
-        }
-
-        guard.events.push(NativePaneEvent::FilesDropped {
-            target_is_local,
-            source_paths,
-            target_dir_override: Some(dest_dir),
-        });
     }
 }
 
@@ -2460,10 +2480,179 @@ mod tests {
     #[test]
     fn test_left_to_right_drag_and_drop_emits_files_dropped_for_remote_pane() {
         use super::super::build_native_row_models;
+        use super::super::windows_dnd::{
+            build_local_shell_data_object, build_remote_data_object, cf_drop_description,
+            cf_file_contents, cf_file_group_descriptor_w, implement_com_object,
+            read_hdrop_paths_from_data_object,
+        };
         use crate::models::FileKind;
+        use std::sync::atomic::AtomicUsize;
+        use windows::Win32::Foundation::{DRAGDROP_E_ALREADYREGISTERED, POINTL};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::System::Com::{
+            FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl, IDataObject_Vtbl,
+            IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+        use windows::Win32::System::Ole::{
+            DROPEFFECT_COPY, DROPEFFECT_NONE, RegisterDragDrop, ReleaseStgMedium,
+        };
+        use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+        use windows::Win32::UI::Controls::{
+            LVIR_BOUNDS, LVIS_DROPHILITED, LVM_GETITEMRECT, LVM_GETITEMSTATE,
+        };
+        use windows::Win32::UI::Shell::{
+            DROPIMAGE_COPY, DROPIMAGE_INVALID, DROPDESCRIPTION,
+        };
         use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+        use windows::core::{BOOL, HRESULT, Ref};
+
+        struct SpyRemoteDataObject {
+            inner: IDataObject,
+            fgd_calls: Arc<AtomicUsize>,
+            fc_calls: Arc<AtomicUsize>,
+        }
+
+        implement_com_object!(SpyRemoteDataObject => SpyRemoteDataObject_Impl {
+            iface0: IDataObject => IDataObject_Vtbl
+        });
+
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        impl IDataObject_Impl for SpyRemoteDataObject_Impl {
+            fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+                if !pformatetcin.is_null() {
+                    let cf = unsafe { (*pformatetcin).cfFormat };
+                    if cf == cf_file_group_descriptor_w() {
+                        self.fgd_calls.fetch_add(1, Ordering::SeqCst);
+                    } else if cf == cf_file_contents() {
+                        self.fc_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                unsafe { self.inner.GetData(pformatetcin) }
+            }
+
+            fn GetDataHere(
+                &self,
+                pformatetc: *const FORMATETC,
+                pmedium: *mut STGMEDIUM,
+            ) -> windows::core::Result<()> {
+                unsafe { self.inner.GetDataHere(pformatetc, pmedium) }
+            }
+
+            fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
+                if !pformatetc.is_null() {
+                    let cf = unsafe { (*pformatetc).cfFormat };
+                    if cf == cf_file_group_descriptor_w() {
+                        self.fgd_calls.fetch_add(1, Ordering::SeqCst);
+                    } else if cf == cf_file_contents() {
+                        self.fc_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                unsafe { self.inner.QueryGetData(pformatetc) }
+            }
+
+            fn GetCanonicalFormatEtc(
+                &self,
+                pformatectin: *const FORMATETC,
+                pformatetcout: *mut FORMATETC,
+            ) -> HRESULT {
+                unsafe { self.inner.GetCanonicalFormatEtc(pformatectin, pformatetcout) }
+            }
+
+            fn SetData(
+                &self,
+                pformatetc: *const FORMATETC,
+                pmedium: *const STGMEDIUM,
+                frelease: BOOL,
+            ) -> windows::core::Result<()> {
+                unsafe { self.inner.SetData(pformatetc, pmedium, frelease.as_bool()) }
+            }
+
+            fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
+                unsafe { self.inner.EnumFormatEtc(dwdirection) }
+            }
+
+            fn DAdvise(
+                &self,
+                pformatetc: *const FORMATETC,
+                advf: u32,
+                padvsink: Ref<IAdviseSink>,
+            ) -> windows::core::Result<u32> {
+                unsafe { self.inner.DAdvise(pformatetc, advf, padvsink.as_ref()) }
+            }
+
+            fn DUnadvise(&self, dwconnection: u32) -> windows::core::Result<()> {
+                unsafe { self.inner.DUnadvise(dwconnection) }
+            }
+
+            fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+                unsafe { self.inner.EnumDAdvise() }
+            }
+        }
+
+        fn utf16_slice_to_string(buf: &[u16]) -> String {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        }
+
+        unsafe fn read_test_drop_description(
+            data_obj: &IDataObject,
+        ) -> windows::core::Result<DROPDESCRIPTION> {
+            use windows::Win32::System::Com::{DVASPECT_CONTENT, TYMED_HGLOBAL};
+
+            let fmt = FORMATETC {
+                cfFormat: cf_drop_description(),
+                ptd: null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            let mut med = unsafe { data_obj.GetData(&fmt)? };
+            let hglobal = unsafe { med.u.hGlobal };
+            assert!(unsafe { GlobalSize(hglobal) } >= size_of::<DROPDESCRIPTION>());
+            let ptr = unsafe { GlobalLock(hglobal) } as *const DROPDESCRIPTION;
+            assert!(!ptr.is_null());
+            let desc = unsafe { std::ptr::read_unaligned(ptr) };
+            unsafe {
+                let _ = GlobalUnlock(hglobal);
+                ReleaseStgMedium(&mut med);
+            }
+            Ok(desc)
+        }
+
+        unsafe fn item_center_screen(hwnd: HWND, row: usize) -> POINTL {
+            let mut rc = RECT {
+                left: LVIR_BOUNDS as i32,
+                ..Default::default()
+            };
+            let _ = unsafe { send_msg(hwnd, LVM_GETITEMRECT, row, &mut rc as *mut _ as isize) };
+            let mut pt = POINT {
+                x: (rc.left + rc.right) / 2,
+                y: (rc.top + rc.bottom) / 2,
+            };
+            let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
+            POINTL { x: pt.x, y: pt.y }
+        }
+
+        unsafe fn empty_area_screen(hwnd: HWND) -> POINTL {
+            let mut rc = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+            let mut pt = POINT {
+                x: (rc.left + rc.right) / 2,
+                y: (rc.bottom - 12).max(rc.top + 80),
+            };
+            let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
+            POINTL { x: pt.x, y: pt.y }
+        }
 
         unsafe {
+            let tmp_dir = tempfile::tempdir().expect("tempdir");
+            let upload_file_path = tmp_dir.path().join("upload_me.txt");
+            std::fs::write(&upload_file_path, b"rustduck test upload payload")
+                .expect("write temp file");
+            let local_dir_str = tmp_dir.path().to_string_lossy().to_string();
+            let local_file_str = upload_file_path.to_string_lossy().to_string();
+
             let hinstance = GetModuleHandleW(None).unwrap_or_default();
             let dummy_parent = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -2485,19 +2674,19 @@ mod tests {
             let host = PlatformHost::new();
             let local_entries = Arc::new(vec![FileEntry {
                 name: "upload_me.txt".into(),
-                path: r"C:\Users\Admin\upload_me.txt".into(),
+                path: local_file_str.clone(),
                 kind: FileKind::File,
                 size: 512,
                 modified_unix: None,
                 permissions: None,
             }]);
             let local_rows = Arc::new(build_native_row_models(&local_entries, true, ".."));
-            let left_snap = NativePaneSnapshot {
+            let mut left_snap = NativePaneSnapshot {
                 tab_idx: 0,
                 is_local: true,
                 remote_protocol: None,
                 remote_drag_ctx: None,
-                current_path: r"C:\Users\Admin".to_string(),
+                current_path: local_dir_str.clone(),
                 bounds_px: (0, 0, 380, 360),
                 scale_factor: 1.0,
                 visible: true,
@@ -2508,7 +2697,7 @@ mod tests {
                 entries_revision: 1,
                 rows: local_rows,
                 entries: local_entries,
-                selected_paths: vec![r"C:\Users\Admin\upload_me.txt".to_string()],
+                selected_paths: vec![local_file_str.clone()],
             };
 
             let remote_entries = Arc::new(vec![FileEntry {
@@ -2543,44 +2732,676 @@ mod tests {
             host.sync_pane_for_parent_hwnd(dummy_parent.0 as isize, &right_snap);
             let _ = host.drain_events();
 
+            let (left_hwnd, right_hwnd) = {
+                let guard = host.state.lock().unwrap();
+                (
+                    HWND(guard.left.hwnd as *mut c_void),
+                    HWND(guard.right.hwnd as *mut c_void),
+                )
+            };
+            let left_target = REGISTERED_DROP_TARGETS.with(|map| {
+                map.borrow()
+                    .get(&(left_hwnd.0 as isize))
+                    .cloned()
+                    .expect("left PaneDropTarget registered")
+            });
+            let right_target = REGISTERED_DROP_TARGETS.with(|map| {
+                map.borrow()
+                    .get(&(right_hwnd.0 as isize))
+                    .cloned()
+                    .expect("right PaneDropTarget registered")
+            });
+
+            // Both panes must have registered OLE IDropTargets on their ListView HWNDs
+            assert_eq!(
+                RegisterDragDrop(left_hwnd, &left_target)
+                    .expect_err("left_hwnd already registered")
+                    .code(),
+                DRAGDROP_E_ALREADYREGISTERED
+            );
+            assert_eq!(
+                RegisterDragDrop(right_hwnd, &right_target)
+                    .expect_err("right_hwnd already registered")
+                    .code(),
+                DRAGDROP_E_ALREADYREGISTERED
+            );
+
+            let local_dobj =
+                build_local_shell_data_object(&local_dir_str, std::slice::from_ref(&local_file_str))
+                    .expect("build_local_shell_data_object");
+            let expected_local_paths = read_hdrop_paths_from_data_object(&local_dobj);
+            assert_eq!(expected_local_paths.len(), 1);
+
+            let fgd_calls = Arc::new(AtomicUsize::new(0));
+            let fc_calls = Arc::new(AtomicUsize::new(0));
+            let raw_remote_dobj = build_remote_data_object(
+                vec![FileEntry {
+                    name: "app.zip".into(),
+                    path: "/prod-bucket/app.zip".into(),
+                    kind: FileKind::File,
+                    size: 4096,
+                    modified_unix: None,
+                    permissions: None,
+                }],
+                None,
+            );
+            let spy_remote_dobj: IDataObject = SpyRemoteDataObject {
+                inner: raw_remote_dobj,
+                fgd_calls: Arc::clone(&fgd_calls),
+                fc_calls: Arc::clone(&fc_calls),
+            }
+            .into();
+
+            let pt_left = empty_area_screen(left_hwnd);
+            let pt_right_row1 = item_center_screen(right_hwnd, 1);
+            let pt_right_empty = empty_area_screen(right_hwnd);
+
+            // 1. Same-pane rejection
+            let mut eff = DROPEFFECT_COPY;
+            left_target
+                .DragEnter(&local_dobj, MODIFIERKEYS_FLAGS(0), pt_left, &mut eff)
+                .expect("left DragEnter same-pane");
+            assert_eq!(eff, DROPEFFECT_NONE);
+            left_target.DragLeave().expect("left DragLeave");
+
+            eff = DROPEFFECT_COPY;
+            right_target
+                .DragEnter(&spy_remote_dobj, MODIFIERKEYS_FLAGS(0), pt_right_row1, &mut eff)
+                .expect("right DragEnter same-pane");
+            assert_eq!(eff, DROPEFFECT_NONE);
+            right_target.DragLeave().expect("right DragLeave");
+
+            // 2. Left -> Right subfolder highlight, DROPDESCRIPTION, DragLeave/row-change cleanup, and Drop
+            eff = DROPEFFECT_NONE;
+            right_target
+                .DragEnter(&local_dobj, MODIFIERKEYS_FLAGS(0), pt_right_row1, &mut eff)
+                .expect("right DragEnter row 1");
+            assert_eq!(eff, DROPEFFECT_COPY);
+
+            eff = DROPEFFECT_NONE;
+            right_target
+                .DragOver(MODIFIERKEYS_FLAGS(0), pt_right_row1, &mut eff)
+                .expect("right DragOver row 1");
+            assert_eq!(eff, DROPEFFECT_COPY);
+            assert_eq!(
+                send_msg(right_hwnd, LVM_GETITEMSTATE, 1, LVIS_DROPHILITED.0 as isize).0 as u32
+                    & LVIS_DROPHILITED.0,
+                LVIS_DROPHILITED.0,
+                "hovering row 1 folder must set LVIS_DROPHILITED"
+            );
+            let desc_row1 = read_test_drop_description(&local_dobj).expect("DROPDESCRIPTION row 1");
+            let desc_type = desc_row1.r#type;
+            let desc_msg = desc_row1.szMessage;
+            let desc_ins = desc_row1.szInsert;
+            assert_eq!(desc_type, DROPIMAGE_COPY);
+            assert_eq!(
+                utf16_slice_to_string(&desc_msg),
+                i18n().drag_copy_to_template()
+            );
+            assert_eq!(utf16_slice_to_string(&desc_ins), "releases");
+
+            // Moving off row 1 to empty area clears LVIS_DROPHILITED and switches label to "prod-bucket"
+            right_target
+                .DragOver(MODIFIERKEYS_FLAGS(0), pt_right_empty, &mut eff)
+                .expect("right DragOver empty");
+            assert_eq!(eff, DROPEFFECT_COPY);
+            assert_eq!(
+                send_msg(right_hwnd, LVM_GETITEMSTATE, 1, LVIS_DROPHILITED.0 as isize).0 as u32
+                    & LVIS_DROPHILITED.0,
+                0,
+                "moving off row 1 must clear LVIS_DROPHILITED"
+            );
+            let desc_empty = read_test_drop_description(&local_dobj).expect("DROPDESCRIPTION empty");
+            let desc_empty_ins = desc_empty.szInsert;
+            assert_eq!(utf16_slice_to_string(&desc_empty_ins), "prod-bucket");
+
+            // DragLeave clears LVIS_DROPHILITED and resets DROPDESCRIPTION to DROPIMAGE_INVALID
+            right_target
+                .DragOver(MODIFIERKEYS_FLAGS(0), pt_right_row1, &mut eff)
+                .expect("right DragOver back to row 1");
+            assert_eq!(
+                send_msg(right_hwnd, LVM_GETITEMSTATE, 1, LVIS_DROPHILITED.0 as isize).0 as u32
+                    & LVIS_DROPHILITED.0,
+                LVIS_DROPHILITED.0
+            );
+            right_target.DragLeave().expect("right DragLeave");
+            assert_eq!(
+                send_msg(right_hwnd, LVM_GETITEMSTATE, 1, LVIS_DROPHILITED.0 as isize).0 as u32
+                    & LVIS_DROPHILITED.0,
+                0,
+                "DragLeave must clear LVIS_DROPHILITED"
+            );
+            let desc_leave =
+                read_test_drop_description(&local_dobj).expect("DROPDESCRIPTION after DragLeave");
+            let desc_leave_type = desc_leave.r#type;
+            let desc_leave_ins = desc_leave.szInsert;
+            assert_eq!(desc_leave_type, DROPIMAGE_INVALID);
+            assert_eq!(utf16_slice_to_string(&desc_leave_ins), "");
+
+            // Re-enter over row 1 and Drop
+            right_target
+                .DragEnter(&local_dobj, MODIFIERKEYS_FLAGS(0), pt_right_row1, &mut eff)
+                .expect("right DragEnter for Drop");
+            assert_eq!(eff, DROPEFFECT_COPY);
+            eff = DROPEFFECT_NONE;
+            right_target
+                .Drop(&local_dobj, MODIFIERKEYS_FLAGS(0), pt_right_row1, &mut eff)
+                .expect("right Drop");
+            assert_eq!(eff, DROPEFFECT_COPY);
+            assert_eq!(
+                send_msg(right_hwnd, LVM_GETITEMSTATE, 1, LVIS_DROPHILITED.0 as isize).0 as u32
+                    & LVIS_DROPHILITED.0,
+                0,
+                "Drop must clear LVIS_DROPHILITED"
+            );
+            let desc_drop =
+                read_test_drop_description(&local_dobj).expect("DROPDESCRIPTION after Drop");
+            let desc_drop_type = desc_drop.r#type;
+            assert_eq!(desc_drop_type, DROPIMAGE_INVALID);
+
+            assert_eq!(
+                host.drain_events(),
+                vec![NativePaneEvent::FilesDropped {
+                    target_is_local: false,
+                    source_paths: expected_local_paths,
+                    target_dir_override: Some("/prod-bucket/releases".to_string()),
+                }]
+            );
+
+            // 3. Right -> Left fast-path drop (0 CFSTR_FILEDESCRIPTORW calls) & virtual drive root guard
+            left_snap.current_path = r"C:\Users\Admin".to_string();
+            left_snap.entries_revision = 2;
+            left_snap.entries = Arc::new(Vec::new());
+            left_snap.rows = Arc::new(build_native_row_models(&[], true, ".."));
+            left_snap.selected_paths = Vec::new();
+            host.sync_pane_for_parent_hwnd(dummy_parent.0 as isize, &left_snap);
+            let _ = host.drain_events();
+
+            eff = DROPEFFECT_NONE;
+            left_target
+                .DragEnter(&spy_remote_dobj, MODIFIERKEYS_FLAGS(0), pt_left, &mut eff)
+                .expect("left DragEnter remote");
+            assert_eq!(eff, DROPEFFECT_COPY);
+            left_target
+                .DragOver(MODIFIERKEYS_FLAGS(0), pt_left, &mut eff)
+                .expect("left DragOver remote");
+            assert_eq!(eff, DROPEFFECT_COPY);
+            left_target
+                .Drop(&spy_remote_dobj, MODIFIERKEYS_FLAGS(0), pt_left, &mut eff)
+                .expect("left Drop remote");
+            assert_eq!(eff, DROPEFFECT_COPY);
+            assert_eq!(
+                fgd_calls.load(Ordering::SeqCst),
+                0,
+                "Right -> Left internal drop must make 0 CFSTR_FILEDESCRIPTORW calls"
+            );
+            assert_eq!(
+                fc_calls.load(Ordering::SeqCst),
+                0,
+                "Right -> Left internal drop must make 0 CFSTR_FILECONTENTS calls"
+            );
+            assert_eq!(
+                host.drain_events(),
+                vec![NativePaneEvent::FilesDropped {
+                    target_is_local: true,
+                    source_paths: vec!["/prod-bucket/app.zip".to_string()],
+                    target_dir_override: Some(r"C:\Users\Admin".to_string()),
+                }]
+            );
+
+            // Virtual drive root "/" rejects drop on empty space
+            left_snap.current_path = "/".to_string();
+            left_snap.has_parent = false;
+            left_snap.entries_revision = 3;
+            left_snap.rows = Arc::new(Vec::new());
+            host.sync_pane_for_parent_hwnd(dummy_parent.0 as isize, &left_snap);
+            eff = DROPEFFECT_COPY;
+            left_target
+                .DragEnter(&spy_remote_dobj, MODIFIERKEYS_FLAGS(0), pt_left, &mut eff)
+                .expect("left DragEnter virtual root");
+            assert_eq!(eff, DROPEFFECT_NONE);
+            left_target
+                .DragOver(MODIFIERKEYS_FLAGS(0), pt_left, &mut eff)
+                .expect("left DragOver virtual root");
+            assert_eq!(eff, DROPEFFECT_NONE);
+            let desc_vroot =
+                read_test_drop_description(&spy_remote_dobj).expect("DROPDESCRIPTION at /");
+            let desc_vroot_type = desc_vroot.r#type;
+            assert_eq!(desc_vroot_type, DROPIMAGE_INVALID);
+            left_target.DragLeave().expect("left DragLeave virtual root");
+            assert_eq!(fgd_calls.load(Ordering::SeqCst), 0);
+
+            drop(left_target);
+            drop(right_target);
+            host.teardown();
+            let _ = DestroyWindow(dummy_parent);
+        }
+    }
+
+    #[test]
+    fn test_in_drag_loop_guard_prevents_sync_pane_from_resetting_listview_mid_drag() {
+        use super::super::build_native_row_models;
+        use crate::models::FileKind;
+        use windows::Win32::UI::Controls::LVM_GETITEMCOUNT;
+
+        let make_entries = |count: usize| -> Arc<Vec<FileEntry>> {
+            Arc::new(
+                (0..count)
+                    .map(|i| FileEntry {
+                        name: format!("file_{i}.txt"),
+                        path: format!(r"C:\work\file_{i}.txt"),
+                        kind: FileKind::File,
+                        size: 64,
+                        modified_unix: None,
+                        permissions: None,
+                    })
+                    .collect(),
+            )
+        };
+
+        unsafe {
+            let hinstance = GetModuleHandleW(None).unwrap_or_default();
+            let dummy_parent = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("rustduck_test_in_drag_loop"),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .expect("dummy parent HWND");
+
+            let host = PlatformHost::new();
+            let entries2 = make_entries(2);
+            let rows2 = Arc::new(build_native_row_models(&entries2, false, ".."));
+            let snap2 = NativePaneSnapshot {
+                tab_idx: 0,
+                is_local: true,
+                remote_protocol: None,
+                remote_drag_ctx: None,
+                current_path: r"C:\work".to_string(),
+                bounds_px: (0, 0, 360, 260),
+                scale_factor: 1.0,
+                visible: true,
+                is_dark: true,
+                sort_col: SortColumn::Name,
+                sort_ascending: true,
+                has_parent: false,
+                entries_revision: 1,
+                rows: rows2,
+                entries: entries2,
+                selected_paths: Vec::new(),
+            };
+            host.sync_pane_for_parent_hwnd(dummy_parent.0 as isize, &snap2);
+            let left_hwnd = HWND(host.state.lock().unwrap().left.hwnd as *mut c_void);
+            assert_eq!(send_msg(left_hwnd, LVM_GETITEMCOUNT, 0, 0).0, 2);
+
+            let entries5 = make_entries(5);
+            let rows5 = Arc::new(build_native_row_models(&entries5, false, ".."));
+            let snap5 = NativePaneSnapshot {
+                entries_revision: 2,
+                rows: rows5,
+                entries: entries5,
+                ..snap2
+            };
+
+            host.in_drag_loop.store(true, Ordering::SeqCst);
+            host.sync_pane_for_parent_hwnd(dummy_parent.0 as isize, &snap5);
+            assert_eq!(
+                send_msg(left_hwnd, LVM_GETITEMCOUNT, 0, 0).0,
+                2,
+                "sync_pane_for_parent_hwnd must not mutate ListView while in_drag_loop is true"
+            );
+
+            host.in_drag_loop.store(false, Ordering::SeqCst);
+            host.sync_pane_for_parent_hwnd(dummy_parent.0 as isize, &snap5);
+            assert_eq!(
+                send_msg(left_hwnd, LVM_GETITEMCOUNT, 0, 0).0,
+                5,
+                "sync_pane_for_parent_hwnd must apply normally once in_drag_loop clears"
+            );
+
+            host.teardown();
+            let _ = DestroyWindow(dummy_parent);
+        }
+    }
+
+    #[test]
+    fn test_prepare_pane_drag_syncs_unselected_row_cleanly_and_flag_guard_resets_on_unwind() {
+        use super::super::build_native_row_models;
+        use crate::models::FileKind;
+        use windows::Win32::UI::Controls::LVM_GETITEMSTATE;
+
+        unsafe {
+            let hinstance = GetModuleHandleW(None).unwrap_or_default();
+            let dummy_parent = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("rustduck_test_prepare_drag"),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .expect("dummy parent HWND");
+
+            let host = PlatformHost::new();
+            let entries = Arc::new(vec![
+                FileEntry {
+                    name: "a.txt".into(),
+                    path: r"C:\work\a.txt".into(),
+                    kind: FileKind::File,
+                    size: 10,
+                    modified_unix: None,
+                    permissions: None,
+                },
+                FileEntry {
+                    name: "b.txt".into(),
+                    path: r"C:\work\b.txt".into(),
+                    kind: FileKind::File,
+                    size: 20,
+                    modified_unix: None,
+                    permissions: None,
+                },
+            ]);
+            let rows = Arc::new(build_native_row_models(&entries, true, ".."));
+            let snap = NativePaneSnapshot {
+                tab_idx: 0,
+                is_local: true,
+                remote_protocol: None,
+                remote_drag_ctx: None,
+                current_path: r"C:\work".to_string(),
+                bounds_px: (0, 0, 360, 260),
+                scale_factor: 1.0,
+                visible: true,
+                is_dark: true,
+                sort_col: SortColumn::Name,
+                sort_ascending: true,
+                has_parent: true,
+                entries_revision: 1,
+                rows,
+                entries,
+                selected_paths: vec![r"C:\work\a.txt".to_string()],
+            };
+            host.sync_pane_for_parent_hwnd(dummy_parent.0 as isize, &snap);
+            let _ = host.drain_events();
             let left_hwnd = HWND(host.state.lock().unwrap().left.hwnd as *mut c_void);
 
-            // Begin drag on row 1 ("upload_me.txt", since row 0 is "..") in the left local pane
-            let nmlv = NMLISTVIEW {
-                hdr: NMHDR {
-                    hwndFrom: left_hwnd,
-                    idFrom: LEFT_LISTVIEW_ID,
-                    code: LVN_BEGINDRAG,
-                },
-                iItem: 1,
-                iSubItem: 0,
+            // Dragging unselected row 2 ("b.txt") while row 1 ("a.txt") was selected
+            let prepared = prepare_pane_drag(
+                &host.state,
+                &host.suppress_selection_events,
+                left_hwnd,
+                true,
+                2,
+            )
+            .expect("prepare_pane_drag on unselected row 2");
+            assert_eq!(prepared.source_paths, vec![r"C:\work\b.txt".to_string()]);
+            assert_eq!(
+                send_msg(left_hwnd, LVM_GETITEMSTATE, 1, LVIS_SELECTED.0 as isize).0 as u32
+                    & LVIS_SELECTED.0,
+                0,
+                "previous selection on row 1 must be cleared"
+            );
+            assert_eq!(
+                send_msg(left_hwnd, LVM_GETITEMSTATE, 2, LVIS_SELECTED.0 as isize).0 as u32
+                    & LVIS_SELECTED.0,
+                LVIS_SELECTED.0,
+                "dragged row 2 must become selected in ListView"
+            );
+            assert_eq!(
+                host.drain_events(),
+                vec![NativePaneEvent::SelectionChanged {
+                    is_local: true,
+                    selected_paths: vec![r"C:\work\b.txt".to_string()],
+                }],
+                "must emit exactly one clean SelectionChanged event without empty intermediate chatter"
+            );
+
+            // AtomicFlagGuard resets in_drag_loop even on early return / panic unwind
+            {
+                let _guard =
+                    AtomicFlagGuard::acquire(&host.in_drag_loop).expect("first acquire succeeds");
+                assert!(host.in_drag_loop.load(Ordering::SeqCst));
+                assert!(
+                    AtomicFlagGuard::acquire(&host.in_drag_loop).is_none(),
+                    "re-entrant acquire while active must fail"
+                );
+            }
+            assert!(!host.in_drag_loop.load(Ordering::SeqCst));
+
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = AtomicFlagGuard::acquire(&host.in_drag_loop).unwrap();
+                assert!(host.in_drag_loop.load(Ordering::SeqCst));
+                panic!("simulated early failure");
+            }));
+            assert!(
+                !host.in_drag_loop.load(Ordering::SeqCst),
+                "AtomicFlagGuard must reset in_drag_loop even on panic unwind"
+            );
+
+            host.teardown();
+            let _ = DestroyWindow(dummy_parent);
+        }
+    }
+
+    #[test]
+    fn test_external_shell_drop_and_s3_bucket_root_policy() {
+        use super::super::build_native_row_models;
+        use super::super::windows_dnd::{
+            build_raw_shell_data_object, read_hdrop_paths_from_data_object,
+        };
+        use crate::models::FileKind;
+        use windows::Win32::Foundation::POINTL;
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_NONE};
+        use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+        use windows::Win32::UI::Controls::{
+            LVIR_BOUNDS, LVIS_DROPHILITED, LVM_GETITEMRECT, LVM_GETITEMSTATE,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
+        unsafe {
+            let tmp_dir = tempfile::tempdir().expect("tempdir");
+            let ext_file = tmp_dir.path().join("external_doc.pdf");
+            std::fs::write(&ext_file, b"external shell payload").expect("write temp file");
+            let dir_str = tmp_dir.path().to_string_lossy().to_string();
+            let file_str = ext_file.to_string_lossy().to_string();
+
+            let hinstance = GetModuleHandleW(None).unwrap_or_default();
+            let dummy_parent = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("rustduck_test_external_s3_root"),
+                WS_POPUP,
+                0,
+                0,
+                800,
+                400,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .expect("dummy parent HWND");
+            let _ = ShowWindow(dummy_parent, SW_SHOWNOACTIVATE);
+
+            let host = PlatformHost::new();
+            let left_snap = NativePaneSnapshot {
+                tab_idx: 0,
+                is_local: true,
+                remote_protocol: None,
+                remote_drag_ctx: None,
+                current_path: r"C:\Users\Admin".to_string(),
+                bounds_px: (0, 0, 380, 360),
+                scale_factor: 1.0,
+                visible: true,
+                is_dark: true,
+                sort_col: SortColumn::Name,
+                sort_ascending: true,
+                has_parent: true,
+                entries_revision: 1,
+                rows: Arc::new(build_native_row_models(&[], true, "..")),
+                entries: Arc::new(Vec::new()),
+                selected_paths: Vec::new(),
+            };
+            let bucket_entries = Arc::new(vec![FileEntry {
+                name: "prod-bucket".into(),
+                path: "/prod-bucket".into(),
+                kind: FileKind::Bucket,
+                size: 0,
+                modified_unix: None,
+                permissions: None,
+            }]);
+            let right_snap = NativePaneSnapshot {
+                tab_idx: 0,
+                is_local: false,
+                remote_protocol: Some(ProtocolKind::S3),
+                remote_drag_ctx: None,
+                current_path: "/".to_string(),
+                bounds_px: (400, 0, 380, 360),
+                scale_factor: 1.0,
+                visible: true,
+                is_dark: true,
+                sort_col: SortColumn::Name,
+                sort_ascending: true,
+                has_parent: false,
+                entries_revision: 1,
+                rows: Arc::new(build_native_row_models(&bucket_entries, false, "..")),
+                entries: bucket_entries,
+                selected_paths: Vec::new(),
+            };
+            host.sync_pane_for_parent_hwnd(dummy_parent.0 as isize, &left_snap);
+            host.sync_pane_for_parent_hwnd(dummy_parent.0 as isize, &right_snap);
+            let _ = host.drain_events();
+
+            let (left_hwnd, right_hwnd) = {
+                let guard = host.state.lock().unwrap();
+                (
+                    HWND(guard.left.hwnd as *mut c_void),
+                    HWND(guard.right.hwnd as *mut c_void),
+                )
+            };
+            let left_target = REGISTERED_DROP_TARGETS.with(|map| {
+                map.borrow()
+                    .get(&(left_hwnd.0 as isize))
+                    .cloned()
+                    .expect("left drop_target")
+            });
+            let right_target = REGISTERED_DROP_TARGETS.with(|map| {
+                map.borrow()
+                    .get(&(right_hwnd.0 as isize))
+                    .cloned()
+                    .expect("right drop_target")
+            });
+
+            let ext_dobj = build_raw_shell_data_object(&dir_str, std::slice::from_ref(&file_str))
+                .expect("raw shell data object");
+            let expected_paths = read_hdrop_paths_from_data_object(&ext_dobj);
+            assert_eq!(expected_paths.len(), 1);
+
+            let mut left_rc = RECT::default();
+            let _ = GetClientRect(left_hwnd, &mut left_rc);
+            let mut left_pt = POINT {
+                x: (left_rc.left + left_rc.right) / 2,
+                y: (left_rc.bottom - 12).max(left_rc.top + 80),
+            };
+            let _ = ClientToScreen(left_hwnd, &mut left_pt);
+            let pt_left = POINTL {
+                x: left_pt.x,
+                y: left_pt.y,
+            };
+
+            // External Explorer drag onto Local pane must be rejected
+            let mut eff = DROPEFFECT_COPY;
+            left_target
+                .DragEnter(&ext_dobj, MODIFIERKEYS_FLAGS(0), pt_left, &mut eff)
+                .expect("left DragEnter external");
+            assert_eq!(eff, DROPEFFECT_NONE);
+            left_target.DragLeave().expect("left DragLeave external");
+
+            // External Explorer drag onto S3 all-buckets root: empty space rejected, bucket row accepted + highlighted
+            let mut right_rc = RECT::default();
+            let _ = GetClientRect(right_hwnd, &mut right_rc);
+            let mut right_empty_pt = POINT {
+                x: (right_rc.left + right_rc.right) / 2,
+                y: (right_rc.bottom - 12).max(right_rc.top + 80),
+            };
+            let _ = ClientToScreen(right_hwnd, &mut right_empty_pt);
+            let pt_right_empty = POINTL {
+                x: right_empty_pt.x,
+                y: right_empty_pt.y,
+            };
+
+            let mut bucket_rc = RECT {
+                left: LVIR_BOUNDS as i32,
                 ..Default::default()
             };
             let _ = send_msg(
-                dummy_parent,
-                WM_NOTIFY,
-                LEFT_LISTVIEW_ID,
-                &nmlv as *const _ as isize,
+                right_hwnd,
+                LVM_GETITEMRECT,
+                0,
+                &mut bucket_rc as *mut _ as isize,
+            );
+            let mut bucket_pt = POINT {
+                x: (bucket_rc.left + bucket_rc.right) / 2,
+                y: (bucket_rc.top + bucket_rc.bottom) / 2,
+            };
+            let _ = ClientToScreen(right_hwnd, &mut bucket_pt);
+            let pt_right_bucket = POINTL {
+                x: bucket_pt.x,
+                y: bucket_pt.y,
+            };
+
+            eff = DROPEFFECT_COPY;
+            right_target
+                .DragEnter(&ext_dobj, MODIFIERKEYS_FLAGS(0), pt_right_empty, &mut eff)
+                .expect("right DragEnter empty at S3 root");
+            assert_eq!(eff, DROPEFFECT_NONE);
+
+            right_target
+                .DragOver(MODIFIERKEYS_FLAGS(0), pt_right_bucket, &mut eff)
+                .expect("right DragOver bucket row");
+            assert_eq!(eff, DROPEFFECT_COPY);
+            assert_eq!(
+                send_msg(right_hwnd, LVM_GETITEMSTATE, 0, LVIS_DROPHILITED.0 as isize).0 as u32
+                    & LVIS_DROPHILITED.0,
+                LVIS_DROPHILITED.0
             );
 
-            // Release mouse button at x=500, y=200 (relative to left_hwnd at x=0, y=0 -> hits right_hwnd at x=100, y=200)
-            let drop_x: i16 = 500;
-            let drop_y: i16 = 200;
-            let packed_lparam = ((drop_y as u16 as usize) << 16) | (drop_x as u16 as usize);
-            let _ = send_msg(left_hwnd, WM_LBUTTONUP, 0, packed_lparam as isize);
-
-            let events = host.drain_events();
-            let _ = DestroyWindow(dummy_parent);
-
+            right_target
+                .Drop(&ext_dobj, MODIFIERKEYS_FLAGS(0), pt_right_bucket, &mut eff)
+                .expect("right Drop onto bucket row");
+            assert_eq!(eff, DROPEFFECT_COPY);
             assert_eq!(
-                events,
+                send_msg(right_hwnd, LVM_GETITEMSTATE, 0, LVIS_DROPHILITED.0 as isize).0 as u32
+                    & LVIS_DROPHILITED.0,
+                0
+            );
+            assert_eq!(
+                host.drain_events(),
                 vec![NativePaneEvent::FilesDropped {
                     target_is_local: false,
-                    source_paths: vec![r"C:\Users\Admin\upload_me.txt".to_string()],
+                    source_paths: expected_paths,
                     target_dir_override: Some("/prod-bucket".to_string()),
-                }],
-                "Dragging a file from the left local pane and releasing over the right remote pane must emit FilesDropped(target_is_local: false)"
+                }]
             );
+
+            drop(left_target);
+            drop(right_target);
+            host.teardown();
+            let _ = DestroyWindow(dummy_parent);
         }
     }
 

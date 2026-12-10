@@ -1,5 +1,9 @@
-use super::windows::resolve_shell_menu_pidls;
-use super::{RemoteDragContext, sanitize_external_drag_component};
+use super::windows::{HostInner, resolve_shell_menu_pidls};
+use super::{
+    NativePaneEvent, RemoteDragContext, can_accept_pane_drop, format_drop_target_label,
+    is_unwritable_pane_root, map_row_index_to_entry, resolve_drop_destination_dir,
+    sanitize_external_drag_component,
+};
 use crate::i18n::i18n;
 use crate::models::FileEntry;
 use crate::services::runtime::tokio_runtime;
@@ -9,18 +13,18 @@ use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::Win32::Foundation::{
     COLORREF, DATA_S_SAMEFORMATETC, DV_E_DVASPECT, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED,
-    E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, ERROR_CANCELLED, FILETIME, GlobalFree, HANDLE,
-    HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, POINT, RECT, S_FALSE, S_OK, SIZE,
-    STG_E_INVALIDFUNCTION, STG_E_INVALIDPOINTER,
+    E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, ERROR_CANCELLED, FILETIME,
+    GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, OLE_E_ADVISENOTSUPPORTED, POINT, POINTL, RECT,
+    S_FALSE, S_OK, SIZE, STG_E_INVALIDFUNCTION, STG_E_INVALIDPOINTER, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawTextW, GdiFlush, GetDC, HBITMAP, HGDIOBJ, ReleaseDC, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteObject, DrawTextW, GdiFlush, GetDC, HBITMAP, HGDIOBJ, ReleaseDC, ScreenToClient,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
@@ -36,18 +40,25 @@ use windows::Win32::System::Memory::{
     GlobalUnlock,
 };
 use windows::Win32::System::Ole::{
-    CF_BITMAP, CF_HDROP, OleDuplicateData, ReleaseStgMedium,
+    CF_BITMAP, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget,
+    IDropTarget_Impl, IDropTarget_Vtbl, OleDuplicateData, ReleaseStgMedium,
 };
-use windows::Win32::UI::Controls::{HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw};
+use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::UI::Controls::{
+    HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw, LIST_VIEW_ITEM_STATE_FLAGS, LVHITTESTINFO,
+    LVIS_DROPHILITED, LVITEMW, LVM_HITTEST, LVM_SETITEMSTATE,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CFSTR_DROPDESCRIPTION, CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CLSID_DragDropHelper,
+    DROPDESCRIPTION, DROPIMAGE_COPY, DROPIMAGE_INVALID, DROPIMAGETYPE,
     DSH_ALLOWDROPDESCRIPTIONTEXT, DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE, FD_UNICODE,
     FD_WRITESTIME, FILEDESCRIPTORW, HDROP, IDataObjectAsyncCapability,
     IDataObjectAsyncCapability_Impl, IDataObjectAsyncCapability_Vtbl, IDragSourceHelper,
-    IDragSourceHelper2, ILClone, ILRemoveLastID, IPersistFolder2, SHCreateDataObject,
-    SHCreateStdEnumFmtEtc, SHDRAGIMAGE, SHParseDisplayName,
+    IDragSourceHelper2, IDropTargetHelper, ILClone, ILRemoveLastID, IPersistFolder2,
+    SHCreateDataObject, SHCreateStdEnumFmtEtc, SHDRAGIMAGE, SHParseDisplayName,
 };
+use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 use windows::core::{BOOL, HRESULT, Interface, PCWSTR, PWSTR, Ref, w};
 
 // Generates the same `#[repr(C)]` ComObject outer wrapper as `#[windows::core::implement(...)]`
@@ -258,6 +269,9 @@ macro_rules! implement_com_object {
     };
 }
 
+#[cfg(test)]
+pub(super) use implement_com_object;
+
 const MAX_DESCRIPTOR_UTF16_LEN: usize = 259;
 const UNIX_TO_WINDOWS_EPOCH_SECS: i64 = 11_644_473_600;
 const WINDOWS_TICKS_PER_SEC: i64 = 10_000_000;
@@ -449,12 +463,11 @@ pub fn read_hdrop_paths_from_data_object(data_obj: &IDataObject) -> Vec<String> 
     paths
 }
 
-/// Builds an OLE Shell `IDataObject` via `SHCreateDataObject` for local paths and marks it
-/// with `cf_rustduck_source_pane() = 1u8`.
+/// Builds an unmarked Shell `IDataObject` via `SHCreateDataObject` (matching an external Explorer drag).
 ///
 /// # Safety
 /// Must be called on an OLE-initialized (`OleInitialize`) thread.
-pub unsafe fn build_local_shell_data_object(
+pub(super) unsafe fn build_raw_shell_data_object(
     parent_dir: &str,
     selected_paths: &[String],
 ) -> anyhow::Result<IDataObject> {
@@ -505,8 +518,19 @@ pub unsafe fn build_local_shell_data_object(
         anyhow::bail!("failed to resolve parent PIDL for {parent_dir}");
     }
 
-    let data_obj: IDataObject =
-        unsafe { SHCreateDataObject(Some(parent_pidl), Some(&child_pidls), None)? };
+    Ok(unsafe { SHCreateDataObject(Some(parent_pidl), Some(&child_pidls), None)? })
+}
+
+/// Builds an OLE Shell `IDataObject` via `SHCreateDataObject` for local paths and marks it
+/// with `cf_rustduck_source_pane() = 1u8`.
+///
+/// # Safety
+/// Must be called on an OLE-initialized (`OleInitialize`) thread.
+pub unsafe fn build_local_shell_data_object(
+    parent_dir: &str,
+    selected_paths: &[String],
+) -> anyhow::Result<IDataObject> {
+    let data_obj = unsafe { build_raw_shell_data_object(parent_dir, selected_paths)? };
     unsafe {
         set_hglobal_bytes(&data_obj, cf_rustduck_source_pane(), &[1u8])?;
     }
@@ -1775,6 +1799,444 @@ pub unsafe fn attach_system_drag_image(
     }
 }
 
+fn write_utf16_fixed<const N: usize>(dst: &mut [u16; N], s: &str) {
+    dst.fill(0);
+    for (i, unit) in s.encode_utf16().take(N.saturating_sub(1)).enumerate() {
+        dst[i] = unit;
+    }
+}
+
+/// Writes `CFSTR_DROPDESCRIPTION` onto `data_obj` (best-effort if the source rejects `SetData`).
+///
+/// # Safety
+/// `data_obj` must be a valid COM `IDataObject` on the current apartment.
+pub unsafe fn write_drop_description(
+    data_obj: &IDataObject,
+    img_type: DROPIMAGETYPE,
+    message: &str,
+    insert: &str,
+) {
+    let mut sz_message = [0u16; 260];
+    let mut sz_insert = [0u16; 260];
+    write_utf16_fixed(&mut sz_message, message);
+    write_utf16_fixed(&mut sz_insert, insert);
+    let desc = DROPDESCRIPTION {
+        r#type: img_type,
+        szMessage: sz_message,
+        szInsert: sz_insert,
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            &desc as *const DROPDESCRIPTION as *const u8,
+            size_of::<DROPDESCRIPTION>(),
+        )
+    };
+    let _ = unsafe { set_hglobal_bytes(data_obj, cf_drop_description(), bytes) };
+}
+
+/// Resets `CFSTR_DROPDESCRIPTION` on `data_obj` to `DROPIMAGE_INVALID` with empty strings.
+///
+/// # Safety
+/// `data_obj` must be a valid COM `IDataObject` on the current apartment.
+pub unsafe fn clear_drop_description(data_obj: &IDataObject) {
+    unsafe {
+        write_drop_description(data_obj, DROPIMAGE_INVALID, "", "");
+    }
+}
+
+fn has_hdrop_format(data_obj: &IDataObject) -> bool {
+    let fmt = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe { data_obj.QueryGetData(&fmt) == S_OK }
+}
+
+unsafe fn set_listview_drop_hilite(lv_hwnd: HWND, row: i32, hilited: bool) {
+    if row < 0 || lv_hwnd.0.is_null() {
+        return;
+    }
+    let lvi = LVITEMW {
+        stateMask: LVIS_DROPHILITED,
+        state: if hilited {
+            LVIS_DROPHILITED
+        } else {
+            LIST_VIEW_ITEM_STATE_FLAGS(0)
+        },
+        ..Default::default()
+    };
+    unsafe {
+        SendMessageW(
+            lv_hwnd,
+            LVM_SETITEMSTATE,
+            Some(WPARAM(row as usize)),
+            Some(LPARAM(&lvi as *const _ as isize)),
+        );
+    }
+}
+
+struct DropTargetUiState {
+    drop_helper: Option<IDropTargetHelper>,
+    helper_init_attempted: bool,
+    hilited_row: i32,
+    last_data_obj: Option<IDataObject>,
+}
+
+struct DropEvaluation {
+    accepted: bool,
+    hilite_row: i32,
+    dest_dir: Option<String>,
+}
+
+/// OLE `IDropTarget` implementation attached to each native `SysListView32` pane.
+pub struct PaneDropTarget {
+    lv_hwnd: isize,
+    target_is_local: bool,
+    state: Weak<Mutex<HostInner>>,
+    ui: Mutex<DropTargetUiState>,
+}
+
+implement_com_object!(pub PaneDropTarget => PaneDropTarget_Impl {
+    iface0: IDropTarget => IDropTarget_Vtbl
+});
+
+impl PaneDropTarget {
+    pub(super) fn new(
+        lv_hwnd: isize,
+        target_is_local: bool,
+        state: Weak<Mutex<HostInner>>,
+    ) -> Self {
+        Self {
+            lv_hwnd,
+            target_is_local,
+            state,
+            ui: Mutex::new(DropTargetUiState {
+                drop_helper: None,
+                helper_init_attempted: false,
+                hilited_row: -1,
+                last_data_obj: None,
+            }),
+        }
+    }
+
+    fn lv_hwnd(&self) -> HWND {
+        HWND(self.lv_hwnd as *mut c_void)
+    }
+
+    fn ensure_drop_helper(&self) -> Option<IDropTargetHelper> {
+        let mut ui = self.ui.lock().ok()?;
+        if !ui.helper_init_attempted {
+            ui.helper_init_attempted = true;
+            ui.drop_helper = unsafe {
+                CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok()
+            };
+        }
+        ui.drop_helper.clone()
+    }
+
+    fn set_hilited_row(&self, new_row: i32) {
+        let prev_row = {
+            let Ok(mut ui) = self.ui.lock() else {
+                return;
+            };
+            if ui.hilited_row == new_row {
+                return;
+            }
+            let prev = ui.hilited_row;
+            ui.hilited_row = new_row;
+            prev
+        };
+        let lv_hwnd = self.lv_hwnd();
+        if lv_hwnd.0.is_null() {
+            return;
+        }
+        if prev_row >= 0 {
+            unsafe {
+                set_listview_drop_hilite(lv_hwnd, prev_row, false);
+            }
+        }
+        if new_row >= 0 {
+            unsafe {
+                set_listview_drop_hilite(lv_hwnd, new_row, true);
+            }
+        }
+    }
+
+    fn evaluate_target(&self, data_obj: Option<&IDataObject>, pt: &POINTL) -> DropEvaluation {
+        let Some(state) = self.state.upgrade() else {
+            return DropEvaluation {
+                accepted: false,
+                hilite_row: -1,
+                dest_dir: None,
+            };
+        };
+
+        let lv_hwnd = self.lv_hwnd();
+        let hit_row = if lv_hwnd.0.is_null() {
+            -1
+        } else {
+            let mut client_pt = POINT { x: pt.x, y: pt.y };
+            let _ = unsafe { ScreenToClient(lv_hwnd, &mut client_pt) };
+            let mut hti = LVHITTESTINFO {
+                pt: client_pt,
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    lv_hwnd,
+                    LVM_HITTEST,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut hti as *mut _ as isize)),
+                )
+                .0 as i32
+            }
+        };
+
+        let source_is_local = data_obj.and_then(read_source_pane_marker);
+        let has_external_files = if source_is_local.is_none() {
+            data_obj.is_some_and(has_hdrop_format)
+        } else {
+            false
+        };
+
+        let guard = state.lock().unwrap();
+        let pane = if self.target_is_local {
+            &guard.left
+        } else {
+            &guard.right
+        };
+        let hovered_entry = if hit_row >= 0 {
+            match map_row_index_to_entry(hit_row as usize, pane.has_parent, &pane.entries) {
+                Some(Ok(e)) => Some(e),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let unwritable_root = is_unwritable_pane_root(
+            self.target_is_local,
+            true,
+            &pane.current_path,
+            pane.remote_protocol,
+            &pane.entries,
+        );
+        let accepted = can_accept_pane_drop(
+            self.target_is_local,
+            source_is_local,
+            has_external_files,
+            unwritable_root,
+            hovered_entry,
+        );
+        if accepted {
+            let hilite_row = if hovered_entry.is_some_and(|e| e.kind.is_dir_like()) {
+                hit_row
+            } else {
+                -1
+            };
+            let dest_dir =
+                resolve_drop_destination_dir(&pane.current_path, hovered_entry, self.target_is_local);
+            DropEvaluation {
+                accepted: true,
+                hilite_row,
+                dest_dir: Some(dest_dir),
+            }
+        } else {
+            DropEvaluation {
+                accepted: false,
+                hilite_row: -1,
+                dest_dir: None,
+            }
+        }
+    }
+
+    fn apply_hover_feedback(
+        &self,
+        data_obj: Option<&IDataObject>,
+        eval: &DropEvaluation,
+    ) -> DROPEFFECT {
+        self.set_hilited_row(eval.hilite_row);
+        let effect = if eval.accepted {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        };
+        if let Some(obj) = data_obj {
+            if let Some(dest_dir) = eval.dest_dir.as_deref() {
+                let label = format_drop_target_label(dest_dir);
+                unsafe {
+                    write_drop_description(
+                        obj,
+                        DROPIMAGE_COPY,
+                        i18n().drag_copy_to_template(),
+                        &label,
+                    );
+                }
+            } else {
+                unsafe {
+                    clear_drop_description(obj);
+                }
+            }
+        }
+        effect
+    }
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+impl IDropTarget_Impl for PaneDropTarget_Impl {
+    fn DragEnter(
+        &self,
+        pdataobj: Ref<IDataObject>,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        if pdweffect.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let Some(data_obj) = pdataobj.as_ref().cloned() else {
+            self.set_hilited_row(-1);
+            unsafe {
+                *pdweffect = DROPEFFECT_NONE;
+            }
+            return Err(E_INVALIDARG.into());
+        };
+
+        if let Ok(mut ui) = self.ui.lock() {
+            ui.last_data_obj = Some(data_obj.clone());
+        }
+
+        let eval = self.evaluate_target(Some(&data_obj), pt);
+        let effect = self.apply_hover_feedback(Some(&data_obj), &eval);
+        unsafe {
+            *pdweffect = effect;
+        }
+        if let Some(helper) = self.ensure_drop_helper() {
+            let win_pt = POINT { x: pt.x, y: pt.y };
+            let _ = unsafe { helper.DragEnter(self.lv_hwnd(), &data_obj, &win_pt, effect) };
+        }
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        if pdweffect.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let data_obj = self
+            .ui
+            .lock()
+            .ok()
+            .and_then(|ui| ui.last_data_obj.clone());
+        let eval = self.evaluate_target(data_obj.as_ref(), pt);
+        let effect = self.apply_hover_feedback(data_obj.as_ref(), &eval);
+        unsafe {
+            *pdweffect = effect;
+        }
+        if let Some(helper) = self.ensure_drop_helper() {
+            let win_pt = POINT { x: pt.x, y: pt.y };
+            let _ = unsafe { helper.DragOver(&win_pt, effect) };
+        }
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> windows::core::Result<()> {
+        self.set_hilited_row(-1);
+        let last_obj = self
+            .ui
+            .lock()
+            .ok()
+            .and_then(|mut ui| ui.last_data_obj.take());
+        if let Some(ref obj) = last_obj {
+            unsafe {
+                clear_drop_description(obj);
+            }
+        }
+        if let Some(helper) = self.ensure_drop_helper() {
+            let _ = unsafe { helper.DragLeave() };
+        }
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        pdataobj: Ref<IDataObject>,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        self.set_hilited_row(-1);
+        let cached_obj = self
+            .ui
+            .lock()
+            .ok()
+            .and_then(|mut ui| ui.last_data_obj.take());
+        if pdweffect.is_null() {
+            if let Some(ref prev) = cached_obj {
+                unsafe {
+                    clear_drop_description(prev);
+                }
+            }
+            return Err(E_POINTER.into());
+        }
+        let Some(data_obj) = pdataobj.as_ref().cloned() else {
+            if let Some(ref prev) = cached_obj {
+                unsafe {
+                    clear_drop_description(prev);
+                }
+            }
+            unsafe {
+                *pdweffect = DROPEFFECT_NONE;
+            }
+            return Err(E_INVALIDARG.into());
+        };
+
+        let eval = self.evaluate_target(Some(&data_obj), pt);
+        let source_paths = if eval.accepted {
+            if self.target_is_local {
+                read_remote_paths_from_data_object(&data_obj)
+            } else {
+                read_hdrop_paths_from_data_object(&data_obj)
+            }
+        } else {
+            Vec::new()
+        };
+        let effect = if eval.accepted && !source_paths.is_empty() {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        };
+
+        unsafe {
+            clear_drop_description(&data_obj);
+            *pdweffect = effect;
+        }
+        if let Some(helper) = self.ensure_drop_helper() {
+            let win_pt = POINT { x: pt.x, y: pt.y };
+            let _ = unsafe { helper.Drop(&data_obj, &win_pt, effect) };
+        }
+
+        if effect != DROPEFFECT_NONE
+            && let Some(dest_dir) = eval.dest_dir
+            && let Some(state) = self.state.upgrade()
+        {
+            let mut guard = state.lock().unwrap();
+            guard.events.push(NativePaneEvent::FilesDropped {
+                target_is_local: self.target_is_local,
+                source_paths,
+                target_dir_override: Some(dest_dir),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1936,13 +2398,6 @@ mod tests {
     fn utf16_slice_to_string(buf: &[u16]) -> String {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..len])
-    }
-
-    fn write_utf16_fixed<const N: usize>(dst: &mut [u16; N], s: &str) {
-        dst.fill(0);
-        for (i, unit) in s.encode_utf16().take(N.saturating_sub(1)).enumerate() {
-            dst[i] = unit;
-        }
     }
 
     unsafe fn read_file_group_descriptor(
