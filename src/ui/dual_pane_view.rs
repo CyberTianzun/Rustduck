@@ -5,7 +5,7 @@ use crate::ui::file_pane::{
 };
 use crate::ui::native_file_list::{
     compute_pane_visibility, sanitize_pane_bounds_px, NativeFileListHost, NativePaneSnapshot,
-    NativeRowViewModel,
+    NativeRowViewModel, RemoteDragContext,
 };
 use crate::ui::{
     accent_blue, accent_red, bg_canvas, bg_elevated, bg_panel, border_subtle, is_dark_theme,
@@ -671,6 +671,7 @@ pub struct NativeFileListElement {
     tab_idx: usize,
     is_local: bool,
     remote_protocol: Option<crate::models::ProtocolKind>,
+    remote_drag_ctx: Option<RemoteDragContext>,
     is_connected: bool,
     settings_open: bool,
     current_path: String,
@@ -765,6 +766,7 @@ impl Element for NativeFileListElement {
             tab_idx: self.tab_idx,
             is_local: self.is_local,
             remote_protocol: self.remote_protocol,
+            remote_drag_ctx: self.remote_drag_ctx.clone(),
             current_path: self.current_path.clone(),
             bounds_px: (x, y, w, h),
             scale_factor: scale,
@@ -816,6 +818,14 @@ fn render_pane_file_table(
             None
         } else {
             tab.connected_protocol.or(Some(tab.form.protocol))
+        },
+        remote_drag_ctx: if is_local {
+            None
+        } else {
+            tab.remote_backend.as_ref().map(|b| RemoteDragContext {
+                backend: Arc::clone(b),
+                transfer_manager: ws.transfer_manager.clone(),
+            })
         },
         is_connected: tab.is_connected,
         settings_open: ws.settings_open || tab.has_action_modal(),

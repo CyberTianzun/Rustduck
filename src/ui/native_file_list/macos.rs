@@ -1,6 +1,6 @@
 use super::{
     CopyUrlMenuEntry, CopyUrlMenuSpec, MAX_SAFE_PANE_POINTS, NativeContextMenuAction,
-    NativeEventSink, NativePaneEvent, NativePaneSnapshot, NativeRowViewModel,
+    NativeEventSink, NativePaneEvent, NativePaneSnapshot, NativeRowViewModel, RemoteDragContext,
     build_copy_url_menu_spec, collect_paths_from_index_set, compute_appkit_frame,
     map_row_index_to_entry, menu_tag_to_remote_url_kind, remote_url_kind_to_menu_tag,
     resolve_drop_destination_dir, resolve_inline_rename_entry, resolve_selected_entries,
@@ -63,6 +63,8 @@ struct MacPaneState {
     tab_idx: usize,
     entries_revision: u64,
     remote_protocol: Option<ProtocolKind>,
+    #[allow(dead_code)]
+    remote_drag_ctx: Option<RemoteDragContext>,
     current_path: String,
     has_parent: bool,
     sort_col: SortColumn,
@@ -88,6 +90,7 @@ impl MacPaneState {
             tab_idx: usize::MAX,
             entries_revision: u64::MAX,
             remote_protocol: None,
+            remote_drag_ctx: None,
             current_path: String::new(),
             has_parent: false,
             sort_col: SortColumn::Name,
@@ -238,6 +241,11 @@ impl PlatformHost {
                 None
             } else {
                 snapshot.remote_protocol
+            };
+            pane.remote_drag_ctx = if snapshot.is_local {
+                None
+            } else {
+                snapshot.remote_drag_ctx.clone()
             };
             pane.current_path = snapshot.current_path.clone();
             pane.has_parent = snapshot.has_parent;
@@ -440,6 +448,7 @@ fn take_mac_teardown_ptrs(
         pane.table_view = 0;
         pane.delegate_obj = 0;
         pane.visible = false;
+        pane.remote_drag_ctx = None;
         tup
     };
     let left = take_pane(&mut inner.left);

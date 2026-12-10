@@ -1,8 +1,8 @@
 use super::{
     CopyUrlMenuEntry, CopyUrlMenuSpec, NativeContextMenuAction, NativeEventSink, NativePaneEvent,
-    NativePaneSnapshot, NativeRowViewModel, build_copy_url_menu_spec, map_row_index_to_entry,
-    resolve_drop_destination_dir, resolve_inline_rename_entry, resolve_selected_entries,
-    should_commit_inline_rename,
+    NativePaneSnapshot, NativeRowViewModel, RemoteDragContext, build_copy_url_menu_spec,
+    map_row_index_to_entry, resolve_drop_destination_dir, resolve_inline_rename_entry,
+    resolve_selected_entries, should_commit_inline_rename,
 };
 use crate::i18n::i18n;
 use crate::models::{FileEntry, ProtocolKind};
@@ -234,6 +234,8 @@ struct PaneControlState {
     tab_idx: usize,
     entries_revision: u64,
     remote_protocol: Option<ProtocolKind>,
+    #[allow(dead_code)]
+    remote_drag_ctx: Option<RemoteDragContext>,
     current_path: String,
     has_parent: bool,
     sort_col: SortColumn,
@@ -255,6 +257,7 @@ impl PaneControlState {
             tab_idx: usize::MAX,
             entries_revision: u64::MAX,
             remote_protocol: None,
+            remote_drag_ctx: None,
             current_path: String::new(),
             has_parent: false,
             sort_col: SortColumn::Name,
@@ -451,6 +454,11 @@ impl PlatformHost {
         } else {
             snapshot.remote_protocol
         };
+        pane.remote_drag_ctx = if snapshot.is_local {
+            None
+        } else {
+            snapshot.remote_drag_ctx.clone()
+        };
         pane.current_path = snapshot.current_path.clone();
         pane.has_parent = snapshot.has_parent;
         pane.rows = Arc::clone(&snapshot.rows);
@@ -552,6 +560,8 @@ impl PlatformHost {
             guard.right.hwnd = 0;
             guard.left.visible = false;
             guard.right.visible = false;
+            guard.left.remote_drag_ctx = None;
+            guard.right.remote_drag_ctx = None;
             guard.parent_hwnd = 0;
             guard.subclass_ctx_ptr = 0;
             guard.events.close();
@@ -2148,6 +2158,7 @@ mod tests {
                     tab_idx: 0,
                     is_local: true,
                     remote_protocol: None,
+                    remote_drag_ctx: None,
                     current_path: r"C:\".to_string(),
                     bounds_px: (0, 0, 360, 240),
                     scale_factor: 1.0,
@@ -2222,6 +2233,7 @@ mod tests {
                 tab_idx: 0,
                 is_local: true,
                 remote_protocol: None,
+                remote_drag_ctx: None,
                 current_path: r"C:\".to_string(),
                 bounds_px: (0, 0, 480, 260),
                 scale_factor: 1.0,
@@ -2349,6 +2361,7 @@ mod tests {
                 tab_idx: 0,
                 is_local: true,
                 remote_protocol: None,
+                remote_drag_ctx: None,
                 current_path: r"C:\".to_string(),
                 bounds_px: (0, 0, 360, 240),
                 scale_factor: 1.0,
@@ -2493,6 +2506,7 @@ mod tests {
                 tab_idx: 0,
                 is_local: true,
                 remote_protocol: None,
+                remote_drag_ctx: None,
                 current_path: r"C:\Users\Admin".to_string(),
                 bounds_px: (0, 0, 380, 360),
                 scale_factor: 1.0,
@@ -2520,6 +2534,7 @@ mod tests {
                 tab_idx: 0,
                 is_local: false,
                 remote_protocol: None,
+                remote_drag_ctx: None,
                 current_path: "/prod-bucket".to_string(),
                 bounds_px: (400, 0, 380, 360),
                 scale_factor: 1.0,

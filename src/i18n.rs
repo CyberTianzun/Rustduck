@@ -1350,6 +1350,31 @@ impl I18n {
         }
     }
 
+    // --- Drag and Drop ---
+    pub fn drag_copy_to_template(&self) -> &'static str {
+        if self.is_zh() {
+            "复制到 %1"
+        } else {
+            "Copy to %1"
+        }
+    }
+
+    pub fn external_target_explorer(&self) -> &'static str {
+        if self.is_zh() {
+            "Windows 资源管理器"
+        } else {
+            "Windows Explorer"
+        }
+    }
+
+    pub fn external_target_finder(&self) -> &'static str {
+        if self.is_zh() {
+            "访达 (Finder)"
+        } else {
+            "Finder"
+        }
+    }
+
     // --- Transfer Drawer ---
     pub fn drawer_title(&self) -> &'static str {
         if self.is_zh() {
@@ -2355,5 +2380,20 @@ mod tests {
         let en_fail = en.msg_copy_url_failed(&"bad key");
         assert!(zh_fail.contains("失败") && zh_fail.contains("bad key"));
         assert!(en_fail.contains("Failed") && en_fail.contains("bad key"));
+    }
+
+    #[test]
+    fn test_drag_drop_i18n_templates_and_external_targets() {
+        let zh = I18n::new(AppLanguage::ZhCn);
+        let en = I18n::new(AppLanguage::EnUs);
+
+        assert_eq!(zh.drag_copy_to_template(), "复制到 %1");
+        assert_eq!(en.drag_copy_to_template(), "Copy to %1");
+
+        assert_eq!(zh.external_target_explorer(), "Windows 资源管理器");
+        assert_eq!(en.external_target_explorer(), "Windows Explorer");
+
+        assert_eq!(zh.external_target_finder(), "访达 (Finder)");
+        assert_eq!(en.external_target_finder(), "Finder");
     }
 }

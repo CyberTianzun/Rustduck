@@ -6,8 +6,10 @@ pub mod windows;
 
 use crate::i18n::I18n;
 use crate::models::{FileEntry, FileKind, ProtocolKind, format_bytes};
+use crate::services::transfer_manager::TransferManager;
 use crate::storage::{
     RemoteUrlKind, S3_PRESIGN_1_HOUR, S3_PRESIGN_7_DAYS, S3_PRESIGN_15_MIN, S3_PRESIGN_24_HOURS,
+    StorageBackend,
 };
 use crate::ui::file_pane::{SortColumn, format_modified_time, join_local_or_remote};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -84,11 +86,24 @@ pub struct NativeRowViewModel {
     pub extension: String,
 }
 
+#[derive(Clone)]
+pub struct RemoteDragContext {
+    pub backend: Arc<dyn StorageBackend>,
+    pub transfer_manager: TransferManager,
+}
+
+impl std::fmt::Debug for RemoteDragContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemoteDragContext { .. }")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NativePaneSnapshot {
     pub tab_idx: usize,
     pub is_local: bool,
     pub remote_protocol: Option<crate::models::ProtocolKind>,
+    pub remote_drag_ctx: Option<RemoteDragContext>,
     pub current_path: String,
     pub bounds_px: (i32, i32, i32, i32),
     pub scale_factor: f32,
@@ -368,6 +383,106 @@ pub fn resolve_drop_destination_dir(
     current_dir.to_string()
 }
 
+/// Sanitizes a single remote entry name into a safe OS file/directory component for external drag-out.
+pub fn sanitize_external_drag_component(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+
+    let scrubbed: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_control()
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    let cleaned = scrubbed.trim_end_matches(['.', ' ']);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+/// Returns `true` when the pane is positioned at a virtual root that cannot accept direct drops
+/// without hovering a subdirectory or bucket (Windows local drive list `"/"` or S3 all-buckets root).
+pub fn is_unwritable_pane_root(
+    is_local: bool,
+    is_windows_os: bool,
+    current_path: &str,
+    remote_protocol: Option<ProtocolKind>,
+    entries: &[FileEntry],
+) -> bool {
+    (is_local && is_windows_os && current_path.trim() == "/")
+        || (!is_local
+            && remote_protocol == Some(ProtocolKind::S3)
+            && entries.iter().any(|e| matches!(e.kind, FileKind::Bucket)))
+}
+
+/// Returns whether a native pane should accept an incoming drag-and-drop operation.
+pub fn can_accept_pane_drop(
+    target_is_local: bool,
+    source_is_local: Option<bool>,
+    has_external_files: bool,
+    is_unwritable_root: bool,
+    hovered_entry: Option<&FileEntry>,
+) -> bool {
+    match source_is_local {
+        Some(src_local) if src_local == target_is_local => return false,
+        Some(_) => {}
+        None => {
+            if target_is_local || !has_external_files {
+                return false;
+            }
+        }
+    }
+    if is_unwritable_root {
+        return hovered_entry.is_some_and(|e| e.kind.is_dir_like());
+    }
+    true
+}
+
+/// Extracts a concise leaf folder name (or root path such as `"C:\"` or `"/"`) for drop feedback.
+pub fn format_drop_target_label(dest_dir: &str) -> String {
+    let trimmed = dest_dir.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return trimmed.to_string();
+    }
+
+    let bytes = trimmed.as_bytes();
+    if (bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return trimmed.to_string();
+    }
+
+    let without_trailing = trimmed.trim_end_matches(['/', '\\']);
+    if without_trailing.is_empty() {
+        return "/".to_string();
+    }
+    let wb = without_trailing.as_bytes();
+    if wb.len() == 2 && wb[0].is_ascii_alphabetic() && wb[1] == b':' {
+        return format!("{without_trailing}\\");
+    }
+
+    without_trailing
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
 pub fn should_commit_inline_rename(original_name: &str, edited_text: &str) -> Option<String> {
     let trimmed = edited_text.trim();
     if trimmed.is_empty() || trimmed == original_name {
@@ -640,6 +755,168 @@ mod tests {
             "/var"
         );
         assert_eq!(resolve_drop_destination_dir("/var", None, false), "/var");
+    }
+
+    #[test]
+    fn test_sanitize_external_drag_component_blocks_traversal_and_scrubs_illegal_chars() {
+        assert_eq!(sanitize_external_drag_component(""), None);
+        assert_eq!(sanitize_external_drag_component("   "), None);
+        assert_eq!(sanitize_external_drag_component("."), None);
+        assert_eq!(sanitize_external_drag_component(".."), None);
+        assert_eq!(sanitize_external_drag_component("..."), None);
+        assert_eq!(
+            sanitize_external_drag_component("a/b\\c:d*e?.txt"),
+            Some("a_b_c_d_e_.txt".into())
+        );
+        assert_eq!(
+            sanitize_external_drag_component("bad\"<name>|here\x00\n.log"),
+            Some("bad__name__here__.log".into())
+        );
+        assert_eq!(
+            sanitize_external_drag_component("季度报告 2026.pdf"),
+            Some("季度报告 2026.pdf".into())
+        );
+    }
+
+    #[test]
+    fn test_can_accept_pane_drop_enforces_cross_pane_and_root_rules() {
+        use crate::models::ProtocolKind;
+
+        let dir_entry = FileEntry {
+            name: "docs".into(),
+            path: "/var/docs".into(),
+            kind: FileKind::Directory,
+            size: 0,
+            modified_unix: None,
+            permissions: None,
+        };
+        let file_entry = FileEntry {
+            name: "report.pdf".into(),
+            path: "/var/report.pdf".into(),
+            kind: FileKind::File,
+            size: 128,
+            modified_unix: None,
+            permissions: None,
+        };
+        let bucket_entry = FileEntry {
+            name: "prod-bucket".into(),
+            path: "/prod-bucket".into(),
+            kind: FileKind::Bucket,
+            size: 0,
+            modified_unix: None,
+            permissions: None,
+        };
+
+        // Explicit is_unwritable_pane_root checks: Windows local "/" vs macOS local "/",
+        // S3 all-buckets root with Bucket entries vs S3 single-bucket root without Bucket entries.
+        assert!(is_unwritable_pane_root(true, true, "/", None, &[]));
+        assert!(!is_unwritable_pane_root(true, false, "/", None, &[]));
+        assert!(!is_unwritable_pane_root(true, true, r"C:\", None, &[]));
+        assert!(is_unwritable_pane_root(
+            false,
+            true,
+            "/",
+            Some(ProtocolKind::S3),
+            std::slice::from_ref(&bucket_entry),
+        ));
+        assert!(!is_unwritable_pane_root(
+            false,
+            true,
+            "/",
+            Some(ProtocolKind::S3),
+            &[dir_entry.clone(), file_entry.clone()],
+        ));
+        assert!(!is_unwritable_pane_root(
+            false,
+            true,
+            "/",
+            Some(ProtocolKind::Sftp),
+            std::slice::from_ref(&dir_entry),
+        ));
+
+        // Same-pane drops are always rejected, even when hovering a folder
+        assert!(!can_accept_pane_drop(
+            true,
+            Some(true),
+            false,
+            false,
+            Some(&dir_entry)
+        ));
+        assert!(!can_accept_pane_drop(
+            false,
+            Some(false),
+            false,
+            false,
+            Some(&dir_entry)
+        ));
+
+        // External files onto local pane are rejected
+        assert!(!can_accept_pane_drop(true, None, true, false, None));
+        assert!(!can_accept_pane_drop(
+            true,
+            None,
+            true,
+            false,
+            Some(&dir_entry)
+        ));
+
+        // Remote onto local pane
+        assert!(can_accept_pane_drop(true, Some(false), false, false, None));
+        assert!(!can_accept_pane_drop(true, Some(false), false, true, None));
+        assert!(!can_accept_pane_drop(
+            true,
+            Some(false),
+            false,
+            true,
+            Some(&file_entry)
+        ));
+        assert!(can_accept_pane_drop(
+            true,
+            Some(false),
+            false,
+            true,
+            Some(&dir_entry)
+        ));
+
+        // Local or external files onto remote pane
+        assert!(can_accept_pane_drop(false, Some(true), false, false, None));
+        assert!(can_accept_pane_drop(false, None, true, false, None));
+        assert!(!can_accept_pane_drop(false, Some(true), false, true, None));
+        assert!(!can_accept_pane_drop(
+            false,
+            None,
+            true,
+            true,
+            Some(&file_entry)
+        ));
+        assert!(can_accept_pane_drop(
+            false,
+            Some(true),
+            false,
+            true,
+            Some(&bucket_entry)
+        ));
+        assert!(can_accept_pane_drop(
+            false,
+            None,
+            true,
+            true,
+            Some(&bucket_entry)
+        ));
+    }
+
+    #[test]
+    fn test_format_drop_target_label_extracts_leaf_or_root() {
+        assert_eq!(
+            format_drop_target_label(r"C:\Users\Admin\Downloads"),
+            "Downloads"
+        );
+        assert_eq!(format_drop_target_label(r"C:\"), r"C:\");
+        assert_eq!(
+            format_drop_target_label("/prod-bucket/releases"),
+            "releases"
+        );
+        assert_eq!(format_drop_target_label("/"), "/");
     }
 
     #[test]
