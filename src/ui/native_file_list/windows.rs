@@ -704,6 +704,7 @@ impl Drop for HostInner {
     }
 }
 
+#[derive(Clone)]
 struct SubclassContext {
     state: Weak<Mutex<HostInner>>,
     suppress_selection: Arc<AtomicBool>,
@@ -1030,34 +1031,25 @@ unsafe extern "system" fn parent_subclass_proc(
             let _ = SetFocus(Some(hwnd));
         }
         if umsg == WM_NOTIFY && lparam.0 != 0 && dwrefdata != 0 {
-            let ctx = &*(dwrefdata as *const SubclassContext);
-            if let Some(state) = ctx.state.upgrade() {
-                let hdr = &*(lparam.0 as *const NMHDR);
-                let from_val = hdr.hwndFrom.0 as isize;
-
-                let pane_side = {
-                    let guard = state.lock().unwrap();
-                    if from_val != 0 && from_val == guard.left.hwnd {
-                        Some(true)
-                    } else if from_val != 0 && from_val == guard.right.hwnd {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                };
-
-                if let Some(is_local) = pane_side {
-                    if let Some(res) = handle_listview_notify(
-                        ctx,
-                        &state,
-                        hdr.hwndFrom,
-                        is_local,
-                        hdr.code,
-                        lparam,
-                    ) {
-                        return res;
-                    }
+            let ctx = (&*(dwrefdata as *const SubclassContext)).clone();
+            let hdr = &*(lparam.0 as *const NMHDR);
+            let from_val = hdr.hwndFrom.0 as isize;
+            let pane_side = ctx.state.upgrade().and_then(|state| {
+                let guard = state.lock().unwrap();
+                if from_val != 0 && from_val == guard.left.hwnd {
+                    Some(true)
+                } else if from_val != 0 && from_val == guard.right.hwnd {
+                    Some(false)
+                } else {
+                    None
                 }
+            });
+
+            if let Some(is_local) = pane_side
+                && let Some(res) =
+                    handle_listview_notify(&ctx, hdr.hwndFrom, is_local, hdr.code, lparam)
+            {
+                return res;
             }
         }
 
@@ -1067,7 +1059,6 @@ unsafe extern "system" fn parent_subclass_proc(
 
 unsafe fn handle_listview_notify(
     ctx: &SubclassContext,
-    state: &Arc<Mutex<HostInner>>,
     lv_hwnd: HWND,
     is_local: bool,
     code: u32,
@@ -1076,6 +1067,7 @@ unsafe fn handle_listview_notify(
     unsafe {
         match code {
             LVN_GETDISPINFOW => {
+                let state = ctx.state.upgrade()?;
                 let di = &mut *(lparam.0 as *mut NMLVDISPINFOW);
                 let row_idx = di.item.iItem as usize;
                 let sub_item = di.item.iSubItem;
@@ -1132,6 +1124,7 @@ unsafe fn handle_listview_notify(
                         return Some(LRESULT(0));
                     }
                 }
+                let state = ctx.state.upgrade()?;
                 let rows = {
                     let guard = state.lock().unwrap();
                     if is_local {
@@ -1158,6 +1151,7 @@ unsafe fn handle_listview_notify(
             }
 
             NM_DBLCLK => {
+                let state = ctx.state.upgrade()?;
                 let nmia = &*(lparam.0 as *const NMITEMACTIVATE);
                 if nmia.iItem >= 0 {
                     let mut guard = state.lock().unwrap();
@@ -1181,6 +1175,7 @@ unsafe fn handle_listview_notify(
             }
 
             LVN_COLUMNCLICK => {
+                let state = ctx.state.upgrade()?;
                 let nmlv = &*(lparam.0 as *const NMLISTVIEW);
                 let col = match nmlv.iSubItem {
                     0 => Some(SortColumn::Name),
@@ -1198,6 +1193,7 @@ unsafe fn handle_listview_notify(
             }
 
             LVN_BEGINLABELEDITW => {
+                let state = ctx.state.upgrade()?;
                 let di = &*(lparam.0 as *const NMLVDISPINFOW);
                 if di.item.iItem < 0 {
                     return Some(LRESULT(1));
@@ -1222,6 +1218,7 @@ unsafe fn handle_listview_notify(
             }
 
             LVN_ENDLABELEDITW => {
+                let state = ctx.state.upgrade()?;
                 let di = &*(lparam.0 as *const NMLVDISPINFOW);
                 let mut guard = state.lock().unwrap();
                 let (tracked_path, has_parent, entries) = if is_local {
@@ -1287,14 +1284,17 @@ unsafe fn handle_listview_notify(
                         send_msg(lv_hwnd, LVM_EDITLABELW, focused as usize, 0);
                     }
                 } else if vk == VK_ESCAPE.0 {
+                    let state = ctx.state.upgrade()?;
                     let mut guard = state.lock().unwrap();
                     guard
                         .events
                         .push(NativePaneEvent::CancelPending { is_local });
                 } else if vk == VK_BACK.0 {
+                    let state = ctx.state.upgrade()?;
                     let mut guard = state.lock().unwrap();
                     guard.events.push(NativePaneEvent::NavigateUp { is_local });
                 } else if vk == VK_DELETE.0 {
+                    let state = ctx.state.upgrade()?;
                     let mut guard = state.lock().unwrap();
                     guard.events.push(NativePaneEvent::ContextMenuCommand {
                         is_local,
@@ -1304,6 +1304,7 @@ unsafe fn handle_listview_notify(
                     let focused =
                         send_msg(lv_hwnd, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize).0;
                     if focused >= 0 {
+                        let state = ctx.state.upgrade()?;
                         let mut guard = state.lock().unwrap();
                         let (has_parent, entries) = if is_local {
                             (guard.left.has_parent, Arc::clone(&guard.left.entries))
@@ -1341,7 +1342,14 @@ unsafe fn handle_listview_notify(
 
             LVN_BEGINDRAG => {
                 let nmlv = &*(lparam.0 as *const NMLISTVIEW);
-                start_pane_drag(ctx, lv_hwnd, is_local, nmlv);
+                start_pane_drag(
+                    ctx.state.clone(),
+                    Arc::clone(&ctx.suppress_selection),
+                    Arc::clone(&ctx.in_drag_loop),
+                    lv_hwnd,
+                    is_local,
+                    nmlv,
+                );
                 Some(LRESULT(0))
             }
 
@@ -1360,20 +1368,22 @@ unsafe extern "system" fn child_subclass_proc(
 ) -> LRESULT {
     unsafe {
         if dwrefdata != 0 {
-            let ctx = &*(dwrefdata as *const SubclassContext);
-            if let Some(state) = ctx.state.upgrade() {
-                let is_local = {
-                    let guard = state.lock().unwrap();
-                    hwnd.0 as isize == guard.left.hwnd
-                };
-
+            let ctx = (&*(dwrefdata as *const SubclassContext)).clone();
+            let is_local_opt = ctx.state.upgrade().map(|state| {
+                let guard = state.lock().unwrap();
+                hwnd.0 as isize == guard.left.hwnd
+            });
+            if let Some(is_local) = is_local_opt {
                 match umsg {
                     WM_NOTIFY if lparam.0 != 0 => {
                         let hdr = &*(lparam.0 as *const NMHDR);
                         if hdr.code == NM_CUSTOMDRAW {
                             let header_hwnd =
                                 HWND(send_msg(hwnd, LVM_GETHEADER, 0, 0).0 as *mut c_void);
-                            if !header_hwnd.0.is_null() && hdr.hwndFrom == header_hwnd {
+                            if !header_hwnd.0.is_null()
+                                && hdr.hwndFrom == header_hwnd
+                                && let Some(state) = ctx.state.upgrade()
+                            {
                                 return handle_header_custom_draw(
                                     &state,
                                     is_local,
@@ -1401,14 +1411,15 @@ unsafe extern "system" fn child_subclass_proc(
                         }
                     }
                     WM_APP_SHOW_CONTEXT_MENU => {
-                        let Some(_menu_guard) = AtomicFlagGuard::acquire(&ctx.in_context_menu) else {
+                        let Some(_menu_guard) = AtomicFlagGuard::acquire(&ctx.in_context_menu)
+                        else {
                             return LRESULT(0);
                         };
                         let _ = ReleaseCapture();
                         let x = (lparam.0 & 0xFFFF) as i16 as i32;
                         let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                         let menu_is_local = wparam.0 != 0;
-                        show_pane_context_menu(ctx, hwnd, menu_is_local, POINT { x, y });
+                        show_pane_context_menu(&ctx.state, hwnd, menu_is_local, POINT { x, y });
                         return LRESULT(0);
                     }
                     _ => {}
@@ -1564,21 +1575,23 @@ unsafe fn handle_header_custom_draw(
     }
 }
 
-struct AtomicFlagGuard<'a> {
-    flag: &'a AtomicBool,
+struct AtomicFlagGuard {
+    flag: Arc<AtomicBool>,
 }
 
-impl<'a> AtomicFlagGuard<'a> {
-    fn acquire(flag: &'a AtomicBool) -> Option<Self> {
+impl AtomicFlagGuard {
+    fn acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
         if flag.swap(true, Ordering::SeqCst) {
             None
         } else {
-            Some(Self { flag })
+            Some(Self {
+                flag: Arc::clone(flag),
+            })
         }
     }
 }
 
-impl Drop for AtomicFlagGuard<'_> {
+impl Drop for AtomicFlagGuard {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::SeqCst);
     }
@@ -1712,25 +1725,20 @@ unsafe fn prepare_pane_drag(
 }
 
 unsafe fn start_pane_drag(
-    ctx: &SubclassContext,
+    state_weak: Weak<Mutex<HostInner>>,
+    suppress_selection: Arc<AtomicBool>,
+    in_drag_loop: Arc<AtomicBool>,
     lv_hwnd: HWND,
     is_local: bool,
     nmlv: &NMLISTVIEW,
 ) {
-    let Some(_drag_guard) = AtomicFlagGuard::acquire(&ctx.in_drag_loop) else {
-        return;
-    };
-    let Some(state) = ctx.state.upgrade() else {
+    let Some(_drag_guard) = AtomicFlagGuard::acquire(&in_drag_loop) else {
         return;
     };
     let Some(prepared) = (unsafe {
-        prepare_pane_drag(
-            &state,
-            &ctx.suppress_selection,
-            lv_hwnd,
-            is_local,
-            nmlv.iItem,
-        )
+        state_weak.upgrade().and_then(|state| {
+            prepare_pane_drag(&state, &suppress_selection, lv_hwnd, is_local, nmlv.iItem)
+        })
     }) else {
         return;
     };
@@ -1793,25 +1801,26 @@ impl Drop for PidlListGuard {
 }
 
 unsafe fn show_pane_context_menu(
-    ctx: &SubclassContext,
+    state_weak: &Weak<Mutex<HostInner>>,
     lv_hwnd: HWND,
     is_local: bool,
     screen_pt: POINT,
 ) {
     unsafe {
-        let Some(state) = ctx.state.upgrade() else {
+        let Some((parent_hwnd_val, current_path, rows, entries, remote_protocol)) =
+            state_weak.upgrade().map(|state| {
+                let guard = state.lock().unwrap();
+                let pane = if is_local { &guard.left } else { &guard.right };
+                (
+                    guard.parent_hwnd,
+                    pane.current_path.clone(),
+                    Arc::clone(&pane.rows),
+                    Arc::clone(&pane.entries),
+                    pane.remote_protocol,
+                )
+            })
+        else {
             return;
-        };
-        let (parent_hwnd_val, current_path, rows, entries, remote_protocol) = {
-            let guard = state.lock().unwrap();
-            let pane = if is_local { &guard.left } else { &guard.right };
-            (
-                guard.parent_hwnd,
-                pane.current_path.clone(),
-                Arc::clone(&pane.rows),
-                Arc::clone(&pane.entries),
-                pane.remote_protocol,
-            )
         };
         let selected_paths = collect_selected_paths_from_hwnd(lv_hwnd, &rows);
         let copy_url_spec = if !is_local {
@@ -1834,7 +1843,7 @@ unsafe fn show_pane_context_menu(
         };
 
         show_standard_native_hmenu(
-            ctx,
+            state_weak,
             lv_hwnd,
             owner_hwnd,
             is_local,
@@ -1900,7 +1909,7 @@ pub(super) unsafe fn resolve_shell_menu_pidls(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn show_standard_native_hmenu(
-    ctx: &SubclassContext,
+    state_weak: &Weak<Mutex<HostInner>>,
     lv_hwnd: HWND,
     owner_hwnd: HWND,
     is_local: bool,
@@ -1963,7 +1972,7 @@ unsafe fn show_standard_native_hmenu(
 
         let _ = DestroyMenu(hmenu);
         if cmd != 0 {
-            dispatch_custom_menu_cmd(ctx, lv_hwnd, is_local, cmd, &url_cmds);
+            dispatch_custom_menu_cmd(state_weak, lv_hwnd, is_local, cmd, &url_cmds);
         }
     }
 }
@@ -2040,7 +2049,7 @@ unsafe fn append_menu_str(hmenu: HMENU, id: u32, label: &str, enabled: bool) {
 }
 
 unsafe fn dispatch_custom_menu_cmd(
-    ctx: &SubclassContext,
+    state_weak: &Weak<Mutex<HostInner>>,
     lv_hwnd: HWND,
     is_local: bool,
     cmd: u32,
@@ -2048,7 +2057,7 @@ unsafe fn dispatch_custom_menu_cmd(
 ) {
     unsafe {
         if let Some((_, kind)) = url_cmds.iter().find(|(id, _)| *id == cmd) {
-            if let Some(state) = ctx.state.upgrade() {
+            if let Some(state) = state_weak.upgrade() {
                 state
                     .lock()
                     .unwrap()
@@ -2081,7 +2090,7 @@ unsafe fn dispatch_custom_menu_cmd(
             _ => None,
         };
 
-        if let (Some(act), Some(state)) = (action, ctx.state.upgrade()) {
+        if let (Some(act), Some(state)) = (action, state_weak.upgrade()) {
             state
                 .lock()
                 .unwrap()
@@ -3194,6 +3203,32 @@ mod tests {
             host.teardown();
             let _ = DestroyWindow(dummy_parent);
         }
+    }
+
+    #[test]
+    fn test_atomic_flag_guard_owns_arc_and_resets_after_original_container_dropped() {
+        struct Container {
+            flag: Arc<AtomicBool>,
+        }
+
+        let observed_flag = Arc::new(AtomicBool::new(false));
+        let container = Box::new(Container {
+            flag: Arc::clone(&observed_flag),
+        });
+        let guard = AtomicFlagGuard::acquire(&container.flag).expect("acquire succeeds");
+        assert!(observed_flag.load(Ordering::SeqCst));
+        assert!(
+            AtomicFlagGuard::acquire(&observed_flag).is_none(),
+            "re-entrant acquire while active must fail"
+        );
+
+        // Drop the original container while the guard is still alive (simulating teardown mid-modal loop)
+        drop(container);
+        assert!(observed_flag.load(Ordering::SeqCst));
+
+        // Dropping the guard must still safely reset the flag to false without UAF
+        drop(guard);
+        assert!(!observed_flag.load(Ordering::SeqCst));
     }
 
     #[test]
