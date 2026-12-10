@@ -1,6 +1,7 @@
 use crate::models::{FileEntry, TransferDirection, TransferStatus, TransferTask};
 use crate::services::runtime::tokio_runtime;
 use crate::storage::StorageBackend;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -343,10 +344,25 @@ fn finalize_task_status(
     }
 }
 
+/// Removes an active directory-crawl cancellation token when `download_entry_to_local_path` exits.
+struct CrawlTokenGuard {
+    id: Uuid,
+    crawl_tokens: Arc<RwLock<HashMap<Uuid, CancellationToken>>>,
+}
+
+impl Drop for CrawlTokenGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.crawl_tokens.write() {
+            guard.remove(&self.id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TransferManager {
     inner: Arc<RwLock<Vec<ManagedTransfer>>>,
     semaphore: Arc<Semaphore>,
+    crawl_tokens: Arc<RwLock<HashMap<Uuid, CancellationToken>>>,
 }
 
 impl TransferManager {
@@ -354,7 +370,24 @@ impl TransferManager {
         Self {
             inner: Arc::new(RwLock::new(Vec::new())),
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            crawl_tokens: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Registers a per-crawl cancellation token tracked by `shutdown()`.
+    fn register_crawl_token(&self) -> (CancellationToken, CrawlTokenGuard) {
+        let id = Uuid::new_v4();
+        let token = CancellationToken::new();
+        if let Ok(mut guard) = self.crawl_tokens.write() {
+            guard.insert(id, token.clone());
+        }
+        (
+            token,
+            CrawlTokenGuard {
+                id,
+                crawl_tokens: self.crawl_tokens.clone(),
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -618,11 +651,24 @@ impl TransferManager {
                 .await;
         }
 
+        let (crawl_cancel, _crawl_guard) = self.register_crawl_token();
+        let mut visited_dirs: HashSet<String> = HashSet::new();
+        visited_dirs.insert(crate::models::normalize_remote_path(&entry.path));
         let mut stack = vec![(entry.path, target_local_path.to_path_buf())];
         while let Some((cur_remote_dir, cur_local_dir)) = stack.pop() {
+            if crawl_cancel.is_cancelled() {
+                return Err(anyhow::anyhow!("Transfer cancelled"));
+            }
             tokio::fs::create_dir_all(&cur_local_dir).await?;
-            let children = source_backend.list_dir(&cur_remote_dir).await?;
+            let children = tokio::select! {
+                biased;
+                _ = crawl_cancel.cancelled() => return Err(anyhow::anyhow!("Transfer cancelled")),
+                res = source_backend.list_dir(&cur_remote_dir) => res?,
+            };
             for child in children {
+                if crawl_cancel.is_cancelled() {
+                    return Err(anyhow::anyhow!("Transfer cancelled"));
+                }
                 let Some(safe_name) =
                     crate::ui::native_file_list::sanitize_external_drag_component(&child.name)
                 else {
@@ -630,7 +676,9 @@ impl TransferManager {
                 };
                 let child_local_path = cur_local_dir.join(&safe_name);
                 if child.kind.is_dir_like() {
-                    stack.push((child.path, child_local_path));
+                    if visited_dirs.insert(crate::models::normalize_remote_path(&child.path)) {
+                        stack.push((child.path, child_local_path));
+                    }
                 } else {
                     self.download_single_file_to_local_path(
                         source_backend.clone(),
@@ -800,11 +848,19 @@ impl TransferManager {
     }
 
     pub fn shutdown(&self) {
-        let mut guard = self.inner.write().expect("transfer lock poisoned");
-        for item in guard.iter_mut() {
-            item.cancel_token.cancel();
+        {
+            let mut guard = self.inner.write().expect("transfer lock poisoned");
+            for item in guard.iter_mut() {
+                item.cancel_token.cancel();
+            }
+            guard.clear();
         }
-        guard.clear();
+        if let Ok(mut crawls) = self.crawl_tokens.write() {
+            for token in crawls.values() {
+                token.cancel();
+            }
+            crawls.clear();
+        }
     }
 
     pub fn snapshot(&self) -> Vec<TransferTask> {
@@ -1821,5 +1877,255 @@ mod tests {
                 .expect("target path must be immediately reusable after cancel cleanup");
             std::fs::remove_file(&target_file).unwrap();
         }
+    }
+
+    struct CyclicDirBackend {
+        list_a_calls: std::sync::atomic::AtomicUsize,
+        list_b_calls: std::sync::atomic::AtomicUsize,
+        dl_a_calls: std::sync::atomic::AtomicUsize,
+        dl_b_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for CyclicDirBackend {
+        fn protocol_name(&self) -> &'static str {
+            "CyclicMock"
+        }
+        async fn connect_and_verify(&self) -> anyhow::Result<String> {
+            Ok("/".to_string())
+        }
+        async fn list_dir(&self, path: &str) -> anyhow::Result<Vec<crate::models::FileEntry>> {
+            use std::sync::atomic::Ordering;
+            match crate::models::normalize_remote_path(path).as_str() {
+                "/dir_a" => {
+                    self.list_a_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![
+                        crate::models::FileEntry {
+                            name: "a.txt".into(),
+                            path: "/dir_a/a.txt".into(),
+                            kind: crate::models::FileKind::File,
+                            size: 5,
+                            modified_unix: None,
+                            permissions: None,
+                        },
+                        crate::models::FileEntry {
+                            name: "dir_b".into(),
+                            path: "/dir_a/dir_b".into(),
+                            kind: crate::models::FileKind::Directory,
+                            size: 0,
+                            modified_unix: None,
+                            permissions: None,
+                        },
+                    ])
+                }
+                "/dir_a/dir_b" => {
+                    self.list_b_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![
+                        crate::models::FileEntry {
+                            name: "b.txt".into(),
+                            path: "/dir_a/dir_b/b.txt".into(),
+                            kind: crate::models::FileKind::File,
+                            size: 5,
+                            modified_unix: None,
+                            permissions: None,
+                        },
+                        crate::models::FileEntry {
+                            name: "back_to_a".into(),
+                            path: "/dir_a/".into(),
+                            kind: crate::models::FileKind::Directory,
+                            size: 0,
+                            modified_unix: None,
+                            permissions: None,
+                        },
+                    ])
+                }
+                other => anyhow::bail!("unexpected path: {other}"),
+            }
+        }
+        async fn create_dir(&self, _path: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn rename(&self, _from: &str, _to: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn remove(&self, _path: &str, _is_dir: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn download_stream(
+            &self,
+            remote_path: &str,
+            writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+            progress: crate::storage::ProgressCallback,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            use std::sync::atomic::Ordering;
+            use tokio::io::AsyncWriteExt;
+            let bytes: &[u8] = match remote_path {
+                "/dir_a/a.txt" => {
+                    self.dl_a_calls.fetch_add(1, Ordering::SeqCst);
+                    b"alpha"
+                }
+                "/dir_a/dir_b/b.txt" => {
+                    self.dl_b_calls.fetch_add(1, Ordering::SeqCst);
+                    b"bravo"
+                }
+                other => anyhow::bail!("unexpected download path: {other}"),
+            };
+            writer.write_all(bytes).await?;
+            writer.flush().await?;
+            progress(bytes.len() as u64);
+            Ok(())
+        }
+        async fn upload_stream(
+            &self,
+            _reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+            _total_size: Option<u64>,
+            _remote_path: &str,
+            _progress: crate::storage::ProgressCallback,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_download_entry_to_local_path_breaks_directory_symlink_cycles() {
+        use std::sync::atomic::Ordering;
+
+        let dst_dir = tempfile::tempdir().unwrap();
+        let target_root = dst_dir.path().join("dir_a");
+
+        let backend_impl = Arc::new(CyclicDirBackend {
+            list_a_calls: std::sync::atomic::AtomicUsize::new(0),
+            list_b_calls: std::sync::atomic::AtomicUsize::new(0),
+            dl_a_calls: std::sync::atomic::AtomicUsize::new(0),
+            dl_b_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let backend: Arc<dyn StorageBackend> = backend_impl.clone();
+        let mgr = TransferManager::new(2);
+
+        let root_entry = crate::models::FileEntry {
+            name: "dir_a".into(),
+            path: "/dir_a".into(),
+            kind: crate::models::FileKind::Directory,
+            size: 0,
+            modified_unix: None,
+            permissions: None,
+        };
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            mgr.download_entry_to_local_path(backend, root_entry, &target_root, "Finder".into()),
+        )
+        .await
+        .expect("cyclic directory crawl must terminate instead of looping forever");
+        res.expect("cyclic directory download should succeed cleanly");
+
+        assert_eq!(backend_impl.list_a_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend_impl.list_b_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend_impl.dl_a_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend_impl.dl_b_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(target_root.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(
+            std::fs::read(target_root.join("dir_b").join("b.txt")).unwrap(),
+            b"bravo"
+        );
+        assert!(!target_root.join("dir_b").join("back_to_a").exists());
+    }
+
+    struct StalledListDirBackend {
+        entered_tx: tokio::sync::watch::Sender<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for StalledListDirBackend {
+        fn protocol_name(&self) -> &'static str {
+            "StalledListDirMock"
+        }
+        async fn connect_and_verify(&self) -> anyhow::Result<String> {
+            Ok("/".to_string())
+        }
+        async fn list_dir(&self, _path: &str) -> anyhow::Result<Vec<crate::models::FileEntry>> {
+            let _ = self.entered_tx.send(true);
+            std::future::pending::<anyhow::Result<Vec<crate::models::FileEntry>>>().await
+        }
+        async fn create_dir(&self, _path: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn rename(&self, _from: &str, _to: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn remove(&self, _path: &str, _is_dir: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn download_stream(
+            &self,
+            _remote_path: &str,
+            _writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+            _progress: crate::storage::ProgressCallback,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn upload_stream(
+            &self,
+            _reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+            _total_size: Option<u64>,
+            _remote_path: &str,
+            _progress: crate::storage::ProgressCallback,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_download_entry_to_local_path_shutdown_aborts_stalled_list_dir_and_releases_backend()
+    {
+        let dst_dir = tempfile::tempdir().unwrap();
+        let target_root = dst_dir.path().join("stalled_dir");
+        let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(StalledListDirBackend { entered_tx });
+        let mgr = TransferManager::new(2);
+        let mgr_task = mgr.clone();
+        let backend_task = backend.clone();
+
+        let handle = tokio::spawn(async move {
+            let entry = crate::models::FileEntry {
+                name: "stalled_dir".into(),
+                path: "/stalled_dir".into(),
+                kind: crate::models::FileKind::Directory,
+                size: 0,
+                modified_unix: None,
+                permissions: None,
+            };
+            mgr_task
+                .download_entry_to_local_path(backend_task, entry, &target_root, "Finder".into())
+                .await
+        });
+
+        entered_rx.wait_for(|entered| *entered).await.unwrap();
+        assert!(Arc::strong_count(&backend) > 1);
+
+        mgr.shutdown();
+
+        let crawl_result = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("shutdown must immediately abort stalled list_dir crawl")
+            .unwrap();
+        assert!(crawl_result.is_err());
+
+        for _ in 0..30 {
+            if Arc::strong_count(&backend) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&backend),
+            1,
+            "shutdown must abort in-flight crawl and release StorageBackend Arc"
+        );
     }
 }

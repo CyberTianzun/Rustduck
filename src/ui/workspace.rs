@@ -1325,13 +1325,20 @@ pub fn build_protocol_config_from_values(
     vals.to_protocol_config()
 }
 
-pub fn detect_newly_completed_transfers(
+/// Inspects a transfer snapshot for active work and new terminal transitions so the
+/// watcher can refresh pane listings on completion and repaint on failed/cancelled states.
+pub fn detect_transfer_watcher_updates(
     seen_completed: &mut HashSet<Uuid>,
+    seen_terminal: &mut HashSet<Uuid>,
     tasks: &[TransferTask],
-) -> (bool, bool, bool) {
+) -> (bool, bool, bool, bool) {
     let mut has_active = false;
     let mut newly_completed_upload = false;
     let mut newly_completed_download = false;
+    let mut newly_failed_or_cancelled = false;
+
+    let mut current_completed = HashSet::new();
+    let mut current_terminal = HashSet::new();
 
     for task in tasks {
         match task.status {
@@ -1339,6 +1346,7 @@ pub fn detect_newly_completed_transfers(
                 has_active = true;
             }
             TransferStatus::Completed => {
+                current_completed.insert(task.id);
                 if seen_completed.insert(task.id) {
                     match task.direction {
                         TransferDirection::Upload => newly_completed_upload = true,
@@ -1346,10 +1354,34 @@ pub fn detect_newly_completed_transfers(
                     }
                 }
             }
-            _ => {}
+            TransferStatus::Failed(_) | TransferStatus::Cancelled => {
+                current_terminal.insert(task.id);
+                if seen_terminal.insert(task.id) {
+                    newly_failed_or_cancelled = true;
+                }
+            }
+            TransferStatus::Paused => {}
         }
     }
 
+    seen_completed.retain(|id| current_completed.contains(id));
+    seen_terminal.retain(|id| current_terminal.contains(id));
+
+    (
+        has_active,
+        newly_completed_upload,
+        newly_completed_download,
+        newly_failed_or_cancelled,
+    )
+}
+
+pub fn detect_newly_completed_transfers(
+    seen_completed: &mut HashSet<Uuid>,
+    tasks: &[TransferTask],
+) -> (bool, bool, bool) {
+    let mut ignored_terminal = HashSet::new();
+    let (has_active, newly_completed_upload, newly_completed_download, _) =
+        detect_transfer_watcher_updates(seen_completed, &mut ignored_terminal, tasks);
     (has_active, newly_completed_upload, newly_completed_download)
 }
 
@@ -1439,6 +1471,7 @@ pub struct RustduckWorkspace {
     pub settings_global_proxy_input: Entity<InputState>,
     pub update_state: UpdateCheckState,
     pub seen_completed_transfers: HashSet<Uuid>,
+    pub seen_terminal_transfers: HashSet<Uuid>,
     last_window_title: String,
 }
 
@@ -1508,6 +1541,7 @@ impl RustduckWorkspace {
             settings_global_proxy_input,
             update_state: UpdateCheckState::Idle,
             seen_completed_transfers: HashSet::new(),
+            seen_terminal_transfers: HashSet::new(),
             last_window_title: String::new(),
         };
         ws.refresh_local_pane(0, window, cx);
@@ -1751,8 +1785,12 @@ impl RustduckWorkspace {
 
                 let keep_going = this.update(cx, |ws, cx| {
                     let snap = ws.transfer_manager.snapshot();
-                    let (has_active, up_done, down_done) =
-                        detect_newly_completed_transfers(&mut ws.seen_completed_transfers, &snap);
+                    let (has_active, up_done, down_done, terminal_changed) =
+                        detect_transfer_watcher_updates(
+                            &mut ws.seen_completed_transfers,
+                            &mut ws.seen_terminal_transfers,
+                            &snap,
+                        );
                     let active_idx = ws.active_tab.min(ws.tabs.len().saturating_sub(1));
                     if down_done {
                         ws.spawn_local_list(active_idx, cx);
@@ -1760,7 +1798,7 @@ impl RustduckWorkspace {
                     if up_done {
                         ws.spawn_remote_list(active_idx, cx);
                     }
-                    if has_active || up_done || down_done {
+                    if has_active || up_done || down_done || terminal_changed {
                         cx.notify();
                     }
                 });
@@ -4287,6 +4325,147 @@ mod tests {
         assert!(active2);
         assert!(!up_done2);
         assert!(!down_done2);
+    }
+
+    #[test]
+    fn test_detect_transfer_watcher_updates_wakes_on_failed_and_cancelled_and_prunes_stale_ids() {
+        let mut seen_completed = HashSet::new();
+        let mut seen_terminal = HashSet::new();
+        let id_cancel = Uuid::new_v4();
+        let id_fail = Uuid::new_v4();
+        let id_done = Uuid::new_v4();
+
+        let make_task = |id: Uuid, dir: TransferDirection, status: TransferStatus| TransferTask {
+            id,
+            file_name: "promise.bin".to_string(),
+            source_path: "/promise.bin".to_string(),
+            dest_path: "Finder".to_string(),
+            direction: dir,
+            total_bytes: 100,
+            transferred_bytes: 50,
+            speed_bytes_per_sec: 10,
+            status,
+            can_pause_resume: false,
+        };
+
+        // 1. Both active -> has_active = true, no completions, no terminal transitions
+        let tasks_active = vec![
+            make_task(id_cancel, TransferDirection::Download, TransferStatus::InProgress),
+            make_task(id_fail, TransferDirection::Upload, TransferStatus::InProgress),
+        ];
+        assert_eq!(
+            detect_transfer_watcher_updates(
+                &mut seen_completed,
+                &mut seen_terminal,
+                &tasks_active
+            ),
+            (true, false, false, false)
+        );
+
+        // 2. First task transitions InProgress -> Cancelled while second stays InProgress
+        let tasks_one_cancelled = vec![
+            make_task(id_cancel, TransferDirection::Download, TransferStatus::Cancelled),
+            make_task(id_fail, TransferDirection::Upload, TransferStatus::InProgress),
+        ];
+        assert_eq!(
+            detect_transfer_watcher_updates(
+                &mut seen_completed,
+                &mut seen_terminal,
+                &tasks_one_cancelled
+            ),
+            (true, false, false, true)
+        );
+
+        // 3. Subsequent poll with same state must NOT re-trigger terminal_changed
+        assert_eq!(
+            detect_transfer_watcher_updates(
+                &mut seen_completed,
+                &mut seen_terminal,
+                &tasks_one_cancelled
+            ),
+            (true, false, false, false)
+        );
+
+        // 4. Second task transitions InProgress -> Failed(_) with no active tasks left
+        let tasks_both_terminal = vec![
+            make_task(id_cancel, TransferDirection::Download, TransferStatus::Cancelled),
+            make_task(
+                id_fail,
+                TransferDirection::Upload,
+                TransferStatus::Failed("broken pipe".into()),
+            ),
+        ];
+        assert_eq!(
+            detect_transfer_watcher_updates(
+                &mut seen_completed,
+                &mut seen_terminal,
+                &tasks_both_terminal
+            ),
+            (false, false, false, true)
+        );
+
+        // 5. Subsequent poll stays quiet (no active, no completions, no new terminal transitions)
+        assert_eq!(
+            detect_transfer_watcher_updates(
+                &mut seen_completed,
+                &mut seen_terminal,
+                &tasks_both_terminal
+            ),
+            (false, false, false, false)
+        );
+
+        // 6. Retrying a failed task prunes its terminal ID so a second failure triggers again
+        let tasks_retry = vec![
+            make_task(id_cancel, TransferDirection::Download, TransferStatus::Cancelled),
+            make_task(id_fail, TransferDirection::Upload, TransferStatus::Queued),
+        ];
+        assert_eq!(
+            detect_transfer_watcher_updates(
+                &mut seen_completed,
+                &mut seen_terminal,
+                &tasks_retry
+            ),
+            (true, false, false, false)
+        );
+        assert!(!seen_terminal.contains(&id_fail));
+        assert!(seen_terminal.contains(&id_cancel));
+
+        let tasks_retry_fail = vec![
+            make_task(id_cancel, TransferDirection::Download, TransferStatus::Cancelled),
+            make_task(
+                id_fail,
+                TransferDirection::Upload,
+                TransferStatus::Failed("timeout".into()),
+            ),
+            make_task(id_done, TransferDirection::Download, TransferStatus::Completed),
+        ];
+        assert_eq!(
+            detect_transfer_watcher_updates(
+                &mut seen_completed,
+                &mut seen_terminal,
+                &tasks_retry_fail
+            ),
+            (false, false, true, true)
+        );
+        assert!(seen_completed.contains(&id_done));
+
+        // 7. Clearing completed/cancelled tasks prunes stale IDs from both tracking sets
+        let tasks_after_clear = vec![make_task(
+            id_fail,
+            TransferDirection::Upload,
+            TransferStatus::Failed("timeout".into()),
+        )];
+        assert_eq!(
+            detect_transfer_watcher_updates(
+                &mut seen_completed,
+                &mut seen_terminal,
+                &tasks_after_clear
+            ),
+            (false, false, false, false)
+        );
+        assert!(!seen_completed.contains(&id_done));
+        assert!(!seen_terminal.contains(&id_cancel));
+        assert!(seen_terminal.contains(&id_fail));
     }
 
     #[test]
