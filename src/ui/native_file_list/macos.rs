@@ -1924,8 +1924,8 @@ extern "C" fn promise_delegate_file_name_for_type(
     provider: *mut AnyObject,
     _file_type: *mut AnyObject,
 ) -> *mut AnyObject {
-    autoreleasepool(|_| unsafe {
-        let safe_name = get_promise_delegate_ctx(this)
+    let safe_name = autoreleasepool(|_| unsafe {
+        get_promise_delegate_ctx(this)
             .and_then(|ctx| {
                 let promise_id = promise_id_from_provider(provider)?;
                 let guard = ctx.entries.lock().unwrap();
@@ -1933,9 +1933,9 @@ extern "C" fn promise_delegate_file_name_for_type(
                     .get(&promise_id)
                     .and_then(|payload| sanitize_external_drag_component(&payload.entry.name))
             })
-            .unwrap_or_else(|| "download".to_string());
-        Retained::autorelease_return(NSString::from_str(&safe_name)).cast()
-    })
+            .unwrap_or_else(|| "download".to_string())
+    });
+    Retained::autorelease_return(NSString::from_str(&safe_name)).cast()
 }
 
 extern "C" fn promise_delegate_operation_queue(
@@ -2046,16 +2046,12 @@ extern "C" fn pasteboard_writer_for_row(
     _tv: *mut AnyObject,
     row: NSInteger,
 ) -> *mut AnyObject {
-    autoreleasepool(|_| unsafe {
+    let writer: Option<Retained<AnyObject>> = autoreleasepool(|_| unsafe {
         if row < 0 {
-            return null_mut();
+            return None;
         }
-        let Some(ctx) = get_delegate_ctx(this) else {
-            return null_mut();
-        };
-        let Some(state) = ctx.state.upgrade() else {
-            return null_mut();
-        };
+        let ctx = get_delegate_ctx(this)?;
+        let state = ctx.state.upgrade()?;
 
         enum WriterSpec {
             Local(String),
@@ -2073,11 +2069,9 @@ extern "C" fn pasteboard_writer_for_row(
             } else {
                 &guard.right
             };
-            let Some(row_vm) = pane.rows.get(row as usize) else {
-                return null_mut();
-            };
+            let row_vm = pane.rows.get(row as usize)?;
             if row_vm.is_parent_row || row_vm.is_bucket || row_vm.path.trim().is_empty() {
-                return null_mut();
+                return None;
             }
             if ctx.is_local {
                 WriterSpec::Local(row_vm.path.clone())
@@ -2085,16 +2079,14 @@ extern "C" fn pasteboard_writer_for_row(
                 let Some(Ok(entry)) =
                     map_row_index_to_entry(row as usize, pane.has_parent, &pane.entries)
                 else {
-                    return null_mut();
+                    return None;
                 };
                 if matches!(entry.kind, FileKind::Bucket) {
-                    return null_mut();
+                    return None;
                 }
-                let Some(drag_ctx) = pane.remote_drag_ctx.clone() else {
-                    return null_mut();
-                };
+                let drag_ctx = pane.remote_drag_ctx.clone()?;
                 if guard.promise_delegate_obj == 0 {
-                    return null_mut();
+                    return None;
                 }
                 WriterSpec::Remote {
                     entry: entry.clone(),
@@ -2107,7 +2099,7 @@ extern "C" fn pasteboard_writer_for_row(
         match spec {
             WriterSpec::Local(path) => {
                 let url = NSURL::fileURLWithPath(&NSString::from_str(&path));
-                Retained::autorelease_return(url).cast()
+                Some(url.into_super().into_super())
             }
             WriterSpec::Remote {
                 entry,
@@ -2115,9 +2107,7 @@ extern "C" fn pasteboard_writer_for_row(
                 promise_del_ptr,
             } => {
                 let promise_del = promise_del_ptr as *mut AnyObject;
-                let Some(promise_ctx) = get_promise_delegate_ctx(promise_del) else {
-                    return null_mut();
-                };
+                let promise_ctx = get_promise_delegate_ctx(promise_del)?;
                 let promise_id = uuid::Uuid::new_v4().to_string();
                 let file_type = if entry.kind.is_dir_like() {
                     NSString::from_str("public.folder")
@@ -2137,7 +2127,7 @@ extern "C" fn pasteboard_writer_for_row(
                 ];
                 let Some(provider) = Retained::<AnyObject>::from_raw(provider_raw) else {
                     promise_ctx.entries.lock().unwrap().remove(&promise_id);
-                    return null_mut();
+                    return None;
                 };
                 let ns_uuid = NSString::from_str(&promise_id);
                 let _: () = msg_send![&*provider, setUserInfo: &*ns_uuid];
@@ -2146,10 +2136,14 @@ extern "C" fn pasteboard_writer_for_row(
                     .unwrap()
                     .active_session_promise_ids
                     .push(promise_id);
-                Retained::autorelease_return(provider)
+                Some(provider)
             }
         }
-    })
+    });
+    match writer {
+        Some(obj) => Retained::autorelease_return(obj),
+        None => null_mut(),
+    }
 }
 
 extern "C" fn dragging_session_will_begin(

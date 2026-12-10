@@ -1215,6 +1215,108 @@ mod tests {
                 && promise_dealloc_fn.contains("release]"),
             "promise_delegate_dealloc must free boxed PromiseDelegateContext and release its NSOperationQueue"
         );
+
+        let extract_fn_body = |fn_sig: &str| -> &str {
+            let start = macos_src
+                .find(fn_sig)
+                .unwrap_or_else(|| panic!("{fn_sig} must exist in macos.rs"));
+            let after_sig = &macos_src[start..];
+            let open_paren = after_sig
+                .find('(')
+                .unwrap_or_else(|| panic!("opening paren for {fn_sig} not found"));
+            let mut paren_depth = 0usize;
+            let mut close_paren = None;
+            for (idx, ch) in after_sig[open_paren..].char_indices() {
+                match ch {
+                    '(' => paren_depth += 1,
+                    ')' => {
+                        paren_depth -= 1;
+                        if paren_depth == 0 {
+                            close_paren = Some(open_paren + idx);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close_paren =
+                close_paren.unwrap_or_else(|| panic!("closing paren for {fn_sig} not found"));
+            let open_brace_offset = after_sig[close_paren..]
+                .find('{')
+                .map(|b| close_paren + b)
+                .unwrap_or_else(|| panic!("opening brace for {fn_sig} not found"));
+            let mut depth = 0usize;
+            for (idx, ch) in after_sig[open_brace_offset..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &after_sig[open_brace_offset..=open_brace_offset + idx];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unclosed brace in {fn_sig}");
+        };
+
+        let assert_autorelease_return_outside_pool = |fn_sig: &str| {
+            let body = extract_fn_body(fn_sig);
+            assert!(
+                body.contains("Retained::autorelease_return("),
+                "{fn_sig} must return autoreleased object via Retained::autorelease_return"
+            );
+            let mut depth = 0isize;
+            let mut pool_depths: Vec<isize> = Vec::new();
+            let mut i = 0usize;
+            while i < body.len() {
+                let rest = &body[i..];
+                if rest.starts_with("autoreleasepool(") {
+                    pool_depths.push(depth);
+                }
+                if rest.starts_with("Retained::autorelease_return(") {
+                    assert!(
+                        pool_depths.is_empty(),
+                        "{fn_sig} must never call Retained::autorelease_return inside a nested autoreleasepool"
+                    );
+                }
+                let ch = rest.chars().next().unwrap();
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        while pool_depths.last().is_some_and(|&pd| depth <= pd) {
+                            pool_depths.pop();
+                        }
+                    }
+                    _ => {}
+                }
+                i += ch.len_utf8();
+            }
+        };
+
+        assert_autorelease_return_outside_pool("extern \"C\" fn promise_delegate_file_name_for_type(");
+        assert_autorelease_return_outside_pool("extern \"C\" fn promise_delegate_operation_queue(");
+        assert_autorelease_return_outside_pool("extern \"C\" fn pasteboard_writer_for_row(");
+
+        let will_begin_body = extract_fn_body("extern \"C\" fn dragging_session_will_begin(");
+        let provider_block_tail = will_begin_body
+            .split("let provider_block")
+            .nth(1)
+            .and_then(|s| s.split("dragging_item.setImageComponentsProvider").next())
+            .expect("provider_block must exist in dragging_session_will_begin");
+        assert!(
+            provider_block_tail.contains("Retained::autorelease_return(")
+                && !provider_block_tail.contains("autoreleasepool"),
+            "provider_block must call Retained::autorelease_return without an inner autoreleasepool"
+        );
+
+        let view_for_col_body = extract_fn_body("extern \"C\" fn view_for_table_column(");
+        assert!(
+            !view_for_col_body.contains("autoreleasepool"),
+            "view_for_table_column must not wrap its autoreleased cell return value in an inner autoreleasepool"
+        );
     }
 
     #[test]
