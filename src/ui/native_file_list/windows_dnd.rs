@@ -19,8 +19,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawTextW, GetDC, HBITMAP, HGDIOBJ, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    DeleteObject, DrawTextW, GdiFlush, GetDC, HBITMAP, HGDIOBJ, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
@@ -1197,6 +1197,7 @@ pub fn build_remote_data_object(
 struct StreamState {
     reader: Option<TrackedDownloadReader>,
     bytes_read: u64,
+    lookahead: Option<u8>,
     eof: bool,
     terminal_error: Option<HRESULT>,
 }
@@ -1225,9 +1226,69 @@ impl RemoteDownloadStream {
             state: Mutex::new(StreamState {
                 reader: None,
                 bytes_read: 0,
+                lookahead: None,
                 eof: false,
                 terminal_error: None,
             }),
+        }
+    }
+}
+
+fn ensure_reader_opened(
+    state: &mut StreamState,
+    entry: &ResolvedVirtualEntry,
+    drag_ctx: Option<&RemoteDragContext>,
+    dest_display_label: &str,
+) -> Result<(), HRESULT> {
+    if state.reader.is_some() {
+        return Ok(());
+    }
+    let Some(ctx) = drag_ctx else {
+        state.terminal_error = Some(E_FAIL);
+        return Err(E_FAIL);
+    };
+    let reader = ctx.transfer_manager.open_tracked_download_reader(
+        Arc::clone(&ctx.backend),
+        entry.remote_path.clone(),
+        entry.file_name.clone(),
+        entry.size,
+        dest_display_label.to_string(),
+    );
+    state.reader = Some(reader);
+    Ok(())
+}
+
+fn probe_eof_if_at_declared_size(
+    state: &mut StreamState,
+    declared_size: u64,
+) -> Result<(), HRESULT> {
+    if state.eof || state.lookahead.is_some() || state.bytes_read < declared_size {
+        return Ok(());
+    }
+    let Some(reader) = state.reader.as_mut() else {
+        return Ok(());
+    };
+    let mut probe = [0u8; 1];
+    match reader.read_chunk(&mut probe) {
+        Ok(0) => {
+            state.eof = true;
+            Ok(())
+        }
+        Ok(1) => {
+            state.lookahead = Some(probe[0]);
+            Ok(())
+        }
+        Ok(_) => unreachable!(),
+        Err(TrackedStreamError::Cancelled) => {
+            let hr = HRESULT::from_win32(ERROR_CANCELLED.0);
+            state.terminal_error = Some(hr);
+            state.reader = None;
+            Err(hr)
+        }
+        Err(TrackedStreamError::Failed(_)) => {
+            state.terminal_error = Some(E_FAIL);
+            state.reader = None;
+            Err(E_FAIL)
         }
     }
 }
@@ -1257,23 +1318,23 @@ impl ISequentialStream_Impl for RemoteDownloadStream_Impl {
             return S_FALSE;
         }
 
-        if state.reader.is_none() {
-            let Some(ctx) = self.drag_ctx.as_ref() else {
-                state.terminal_error = Some(E_FAIL);
-                return E_FAIL;
-            };
-            let reader = ctx.transfer_manager.open_tracked_download_reader(
-                Arc::clone(&ctx.backend),
-                self.entry.remote_path.clone(),
-                self.entry.file_name.clone(),
-                self.entry.size,
-                self.dest_display_label.clone(),
-            );
-            state.reader = Some(reader);
+        if let Err(hr) = ensure_reader_opened(
+            &mut state,
+            &self.entry,
+            self.drag_ctx.as_ref(),
+            &self.dest_display_label,
+        ) {
+            return hr;
         }
 
         let out = unsafe { std::slice::from_raw_parts_mut(pv as *mut u8, cb as usize) };
         let mut total_read = 0usize;
+        if let Some(b) = state.lookahead.take() {
+            out[0] = b;
+            total_read = 1;
+            state.bytes_read = state.bytes_read.saturating_add(1);
+        }
+
         while total_read < out.len() {
             let chunk_res = state
                 .reader
@@ -1301,6 +1362,10 @@ impl ISequentialStream_Impl for RemoteDownloadStream_Impl {
                     return E_FAIL;
                 }
             }
+        }
+
+        if let Err(hr) = probe_eof_if_at_declared_size(&mut state, self.entry.size) {
+            return hr;
         }
 
         if !pcbread.is_null() {
@@ -1402,6 +1467,27 @@ impl IStream_Impl for RemoteDownloadStream_Impl {
             }
         }
 
+        if cb == 0 && self.entry.size == 0 {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| windows::core::Error::from(E_FAIL))?;
+            if let Some(err_hr) = state.terminal_error {
+                return Err(err_hr.into());
+            }
+            if !state.eof {
+                ensure_reader_opened(
+                    &mut state,
+                    &self.entry,
+                    self.drag_ctx.as_ref(),
+                    &self.dest_display_label,
+                )
+                .map_err(windows::core::Error::from)?;
+                probe_eof_if_at_declared_size(&mut state, self.entry.size)
+                    .map_err(windows::core::Error::from)?;
+            }
+        }
+
         if !pcbread.is_null() {
             unsafe {
                 *pcbread = total_read;
@@ -1478,38 +1564,13 @@ impl IStream_Impl for RemoteDownloadStream_Impl {
     }
 }
 
-/// Attaches a system drag ghost (`CLSID_DragDropHelper` -> `IDragSourceHelper2`) to `data_obj`,
-/// falling back to a 32-bpp ARGB `SHDRAGIMAGE` bitmap when `InitializeFromWindow` is unavailable.
-///
-/// # Safety
-/// Must be called on an OLE-initialized thread with valid Win32 `HWND`, `HIMAGELIST`, and `HFONT`
-/// handles (or `0`/default when testing bitmap fallback).
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn attach_system_drag_image(
-    lv_hwnd: HWND,
-    pt_client: POINT,
-    data_obj: &IDataObject,
+unsafe fn build_fallback_drag_bitmap(
     fallback_icon_list: isize,
     fallback_icon_idx: i32,
     primary_label: &str,
     total_count: usize,
     ui_font: isize,
-) {
-    let Ok(helper) =
-        (unsafe { CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) })
-    else {
-        return;
-    };
-    if let Ok(helper2) = helper.cast::<IDragSourceHelper2>() {
-        let _ = unsafe { helper2.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32) };
-    }
-
-    if !lv_hwnd.0.is_null()
-        && unsafe { helper.InitializeFromWindow(Some(lv_hwnd), Some(&pt_client), data_obj) }.is_ok()
-    {
-        return;
-    }
-
+) -> Option<(HBITMAP, *mut c_void, i32, i32)> {
     let label = if total_count > 1 {
         format!("{primary_label} ({total_count})")
     } else if primary_label.is_empty() {
@@ -1523,7 +1584,7 @@ pub unsafe fn attach_system_drag_image(
         let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
         if hdc_mem.0.is_null() {
             ReleaseDC(None, hdc_screen);
-            return;
+            return None;
         }
 
         let prev_font = if ui_font != 0 {
@@ -1573,7 +1634,7 @@ pub unsafe fn attach_system_drag_image(
             }
             let _ = DeleteDC(hdc_mem);
             ReleaseDC(None, hdc_screen);
-            return;
+            return None;
         };
         if bits.is_null() {
             let _ = DeleteObject(HGDIOBJ(hbmp.0));
@@ -1582,17 +1643,21 @@ pub unsafe fn attach_system_drag_image(
             }
             let _ = DeleteDC(hdc_mem);
             ReleaseDC(None, hdc_screen);
-            return;
+            return None;
         }
 
         let old_bm = SelectObject(hdc_mem, HGDIOBJ(hbmp.0));
-        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
-        const BG_ARGB: u32 = 0xFF_F4F6FA;
-        const BORDER_ARGB: u32 = 0xFF_CBD5E1;
-        for y in 0..height {
-            for x in 0..width {
-                let is_border = x == 0 || y == 0 || x == width - 1 || y == height - 1;
-                pixels[(y * width + x) as usize] = if is_border { BORDER_ARGB } else { BG_ARGB };
+        {
+            let pixels =
+                std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
+            const BG_ARGB: u32 = 0xFF_F4F6FA;
+            const BORDER_ARGB: u32 = 0xFF_CBD5E1;
+            for y in 0..height {
+                for x in 0..width {
+                    let is_border = x == 0 || y == 0 || x == width - 1 || y == height - 1;
+                    pixels[(y * width + x) as usize] =
+                        if is_border { BORDER_ARGB } else { BG_ARGB };
+                }
             }
         }
 
@@ -1624,18 +1689,74 @@ pub unsafe fn attach_system_drag_image(
             );
         }
 
-        // GDI text/icon routines zero out the alpha byte of touched pixels on 32-bpp DIBs.
-        for px in pixels.iter_mut() {
-            *px |= 0xFF00_0000;
-        }
-
         if let Some(old_f) = prev_font {
             let _ = SelectObject(hdc_mem, old_f);
         }
+        let _ = GdiFlush();
         let _ = SelectObject(hdc_mem, old_bm);
         let _ = DeleteDC(hdc_mem);
         ReleaseDC(None, hdc_screen);
 
+        // GDI text/icon routines zero out the alpha byte of touched pixels on 32-bpp DIBs.
+        // Mutate `bits` only after GdiFlush() and deselection from `hdc_mem` so queued GDI
+        // draws cannot overwrite alpha back to 0x00 and no `&mut [u32]` aliases FFI writes.
+        {
+            let pixels =
+                std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
+            for px in pixels.iter_mut() {
+                *px |= 0xFF00_0000;
+            }
+        }
+
+        Some((hbmp, bits, width, height))
+    }
+}
+
+/// Attaches a system drag ghost (`CLSID_DragDropHelper` -> `IDragSourceHelper2`) to `data_obj`,
+/// falling back to a 32-bpp ARGB `SHDRAGIMAGE` bitmap when `InitializeFromWindow` is unavailable.
+///
+/// # Safety
+/// Must be called on an OLE-initialized thread with valid Win32 `HWND`, `HIMAGELIST`, and `HFONT`
+/// handles (or `0`/default when testing bitmap fallback).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn attach_system_drag_image(
+    lv_hwnd: HWND,
+    pt_client: POINT,
+    data_obj: &IDataObject,
+    fallback_icon_list: isize,
+    fallback_icon_idx: i32,
+    primary_label: &str,
+    total_count: usize,
+    ui_font: isize,
+) {
+    let Ok(helper) = (unsafe {
+        CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
+    }) else {
+        return;
+    };
+    if let Ok(helper2) = helper.cast::<IDragSourceHelper2>() {
+        let _ = unsafe { helper2.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32) };
+    }
+
+    if !lv_hwnd.0.is_null()
+        && unsafe { helper.InitializeFromWindow(Some(lv_hwnd), Some(&pt_client), data_obj) }.is_ok()
+    {
+        return;
+    }
+
+    let Some((hbmp, _bits, width, height)) = (unsafe {
+        build_fallback_drag_bitmap(
+            fallback_icon_list,
+            fallback_icon_idx,
+            primary_label,
+            total_count,
+            ui_font,
+        )
+    }) else {
+        return;
+    };
+
+    unsafe {
         let shdi = SHDRAGIMAGE {
             sizeDragImage: SIZE {
                 cx: width,
@@ -2412,6 +2533,239 @@ mod tests {
                     0,
                 );
             }
+        });
+    }
+
+    #[test]
+    fn test_remote_stream_stopping_at_stat_cb_size_marks_completed_and_buffers_growth() {
+        use windows::Win32::System::Com::StructuredStorage::{
+            CreateStreamOnHGlobal, GetHGlobalFromStream,
+        };
+        use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG};
+
+        run_with_ole(|| {
+            let exact_payload: Vec<u8> = (0..4096).map(|i| (i % 233) as u8).collect();
+            let grown_payload = b"0123456789ABCDE".to_vec();
+            let mut backend = MockRemoteBackend::new();
+            backend
+                .files
+                .insert("/root/exact.bin".into(), exact_payload.clone());
+            backend.files.insert("/root/empty.bin".into(), Vec::new());
+            backend
+                .files
+                .insert("/root/grown.bin".into(), grown_payload.clone());
+            backend.fail_files.insert(
+                "/root/tail_fail.bin".into(),
+                (vec![0x5Au8; 512], "tail check failed".into()),
+            );
+
+            let mgr = TransferManager::new(2);
+            let dobj = build_remote_data_object(
+                vec![
+                    FileEntry {
+                        name: "exact.bin".into(),
+                        path: "/root/exact.bin".into(),
+                        kind: FileKind::File,
+                        size: exact_payload.len() as u64,
+                        modified_unix: None,
+                        permissions: None,
+                    },
+                    FileEntry {
+                        name: "empty.bin".into(),
+                        path: "/root/empty.bin".into(),
+                        kind: FileKind::File,
+                        size: 0,
+                        modified_unix: None,
+                        permissions: None,
+                    },
+                    FileEntry {
+                        name: "grown.bin".into(),
+                        path: "/root/grown.bin".into(),
+                        kind: FileKind::File,
+                        size: 10, // Metadata lags behind actual 15-byte server payload
+                        modified_unix: None,
+                        permissions: None,
+                    },
+                    FileEntry {
+                        name: "tail_fail.bin".into(),
+                        path: "/root/tail_fail.bin".into(),
+                        kind: FileKind::File,
+                        size: 512,
+                        modified_unix: None,
+                        permissions: None,
+                    },
+                ],
+                Some(RemoteDragContext {
+                    backend: Arc::new(backend),
+                    transfer_manager: mgr.clone(),
+                }),
+            );
+
+            unsafe {
+                // 1. Read exact stat.cbSize (4096) bytes without trailing 0-byte Read, then drop immediately
+                let fmt0 = FORMATETC {
+                    cfFormat: cf_file_contents(),
+                    ptd: null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: 0,
+                    tymed: TYMED_ISTREAM.0 as u32,
+                };
+                let mut med0 = dobj.GetData(&fmt0).expect("GetData exact.bin");
+                let stream0: IStream = (*med0.u.pstm).clone().expect("IStream 0");
+                let mut stat0 = STATSTG::default();
+                stream0.Stat(&mut stat0, STATFLAG_NONAME).expect("Stat 0");
+                assert_eq!(stat0.cbSize, 4096);
+
+                let mut buf0 = vec![0u8; stat0.cbSize as usize];
+                let mut read0 = 0u32;
+                stream0
+                    .Read(
+                        buf0.as_mut_ptr() as *mut c_void,
+                        stat0.cbSize as u32,
+                        Some(&mut read0),
+                    )
+                    .ok()
+                    .expect("Read exact stat.cbSize");
+                assert_eq!(read0, 4096);
+                assert_eq!(buf0, exact_payload);
+                drop(stream0);
+                ReleaseStgMedium(&mut med0);
+                assert_eq!(
+                    mgr.snapshot()[0].status,
+                    TransferStatus::Completed,
+                    "stopping right at STATSTG.cbSize must finalize as Completed"
+                );
+
+                // 2. CopyTo(&dst, stat.cbSize) on exact.bin and empty.bin (cbSize == 0)
+                let mut med0_copy = dobj.GetData(&fmt0).expect("GetData exact.bin copy");
+                let stream0_copy: IStream = (*med0_copy.u.pstm).clone().expect("IStream 0 copy");
+                let dst0 = CreateStreamOnHGlobal(HGLOBAL::default(), true).unwrap();
+                stream0_copy
+                    .CopyTo(&dst0, 4096, None, None)
+                    .expect("CopyTo exact cbSize");
+                let hg0 = GetHGlobalFromStream(&dst0).unwrap();
+                let ptr0 = GlobalLock(hg0) as *const u8;
+                assert_eq!(
+                    std::slice::from_raw_parts(ptr0, 4096),
+                    exact_payload.as_slice()
+                );
+                let _ = GlobalUnlock(hg0);
+                drop(stream0_copy);
+                ReleaseStgMedium(&mut med0_copy);
+                assert_eq!(mgr.snapshot()[1].status, TransferStatus::Completed);
+
+                let fmt1 = FORMATETC { lindex: 1, ..fmt0 };
+                let mut med1 = dobj.GetData(&fmt1).expect("GetData empty.bin");
+                let stream1: IStream = (*med1.u.pstm).clone().expect("IStream 1");
+                let dst1 = CreateStreamOnHGlobal(HGLOBAL::default(), true).unwrap();
+                stream1.CopyTo(&dst1, 0, None, None).expect("CopyTo 0 bytes");
+                drop(stream1);
+                ReleaseStgMedium(&mut med1);
+                assert_eq!(mgr.snapshot()[2].status, TransferStatus::Completed);
+
+                // 3. File grew beyond entry.size: lookahead byte is preserved cleanly across Read calls
+                let fmt2 = FORMATETC { lindex: 2, ..fmt0 };
+                let mut med2 = dobj.GetData(&fmt2).expect("GetData grown.bin");
+                let stream2: IStream = (*med2.u.pstm).clone().expect("IStream 2");
+                let mut first_part = [0u8; 10];
+                let mut n_first = 0u32;
+                stream2
+                    .Read(first_part.as_mut_ptr() as *mut c_void, 10, Some(&mut n_first))
+                    .ok()
+                    .expect("first Read 10 bytes");
+                assert_eq!(n_first, 10);
+                assert_eq!(&first_part, b"0123456789");
+
+                let mut second_part = [0u8; 16];
+                let mut n_second = 0u32;
+                stream2
+                    .Read(
+                        second_part.as_mut_ptr() as *mut c_void,
+                        16,
+                        Some(&mut n_second),
+                    )
+                    .ok()
+                    .expect("second Read delivers lookahead + remainder");
+                assert_eq!(n_second, 5);
+                assert_eq!(&second_part[..5], b"ABCDE");
+                drop(stream2);
+                ReleaseStgMedium(&mut med2);
+                assert_eq!(mgr.snapshot()[3].status, TransferStatus::Completed);
+
+                // 4. Backend error right after declared size propagates E_FAIL instead of false Completed
+                let fmt3 = FORMATETC { lindex: 3, ..fmt0 };
+                let mut med3 = dobj.GetData(&fmt3).expect("GetData tail_fail.bin");
+                let stream3: IStream = (*med3.u.pstm).clone().expect("IStream 3");
+                let mut buf3 = [0u8; 512];
+                let mut n3 = 0u32;
+                let hr3 = stream3.Read(buf3.as_mut_ptr() as *mut c_void, 512, Some(&mut n3));
+                assert_eq!(hr3, E_FAIL);
+                drop(stream3);
+                ReleaseStgMedium(&mut med3);
+                assert!(
+                    matches!(mgr.snapshot()[4].status, TransferStatus::Failed(ref msg) if msg.contains("tail check failed")),
+                    "expected Failed(tail check failed), got {:?}",
+                    mgr.snapshot()[4].status
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn test_fallback_drag_bitmap_flushes_gdi_and_preserves_opaque_alpha() {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+        use windows::Win32::UI::Shell::{
+            SHFILEINFOW, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+            SHGetFileInfoW,
+        };
+
+        run_with_ole(|| unsafe {
+            let mut sfi = SHFILEINFOW::default();
+            let sys_list = SHGetFileInfoW(
+                w!("report.txt"),
+                FILE_ATTRIBUTE_NORMAL,
+                Some(&mut sfi),
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+            ) as isize;
+            let (hbmp, bits, width, height) =
+                build_fallback_drag_bitmap(sys_list, sfi.iIcon, "report.pdf", 2, 0)
+                    .expect("build_fallback_drag_bitmap");
+
+            let slice = std::slice::from_raw_parts(bits as *const u32, (width * height) as usize);
+            let mut opaque_count = 0usize;
+            let mut non_bg_text_pixels = 0usize;
+            let mut non_bg_icon_pixels = 0usize;
+            for y in 1..(height - 1) {
+                for x in 1..(width - 1) {
+                    let px = slice[(y * width + x) as usize];
+                    assert_eq!(
+                        px & 0xFF00_0000,
+                        0xFF00_0000,
+                        "every DIB pixel at ({x},{y}) must retain opaque 0xFF alpha after GdiFlush"
+                    );
+                    opaque_count += 1;
+                    let rgb = px & 0x00FF_FFFF;
+                    if rgb != 0x00F4_F6FA && rgb != 0x00CB_D5E1 {
+                        if x >= 28 {
+                            non_bg_text_pixels += 1;
+                        } else {
+                            non_bg_icon_pixels += 1;
+                        }
+                    }
+                }
+            }
+
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            assert!(opaque_count > 0);
+            assert!(
+                non_bg_text_pixels > 10,
+                "expected flushed opaque glyph pixels in text area, got {non_bg_text_pixels}"
+            );
+            assert!(
+                sys_list == 0 || non_bg_icon_pixels > 5,
+                "expected opaque icon pixels when system image list is available, got {non_bg_icon_pixels}"
+            );
         });
     }
 
