@@ -6980,6 +6980,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "block2 0.6.2",
  "chrono",
  "dirs 5.0.1",
  "futures",

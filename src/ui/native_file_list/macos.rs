@@ -1,40 +1,48 @@
 use super::{
     CopyUrlMenuEntry, CopyUrlMenuSpec, MAX_SAFE_PANE_POINTS, NativeContextMenuAction,
     NativeEventSink, NativePaneEvent, NativePaneSnapshot, NativeRowViewModel, RemoteDragContext,
-    build_copy_url_menu_spec, collect_paths_from_index_set, compute_appkit_frame,
-    map_row_index_to_entry, menu_tag_to_remote_url_kind, remote_url_kind_to_menu_tag,
-    resolve_drop_destination_dir, resolve_inline_rename_entry, resolve_selected_entries,
+    build_copy_url_menu_spec, can_accept_pane_drop, collect_paths_from_index_set,
+    compute_appkit_frame, is_unwritable_pane_root, map_row_index_to_entry,
+    menu_tag_to_remote_url_kind, remote_url_kind_to_menu_tag, resolve_drop_destination_dir,
+    resolve_inline_rename_entry, resolve_selected_entries, sanitize_external_drag_component,
     should_commit_inline_rename,
 };
 use crate::i18n::i18n;
-use crate::models::{FileEntry, ProtocolKind};
+use crate::models::{FileEntry, FileKind, ProtocolKind};
+use crate::services::runtime::tokio_runtime;
 use crate::ui::file_pane::SortColumn;
+use block2::{DynBlock, RcBlock};
 use futures::channel::mpsc::UnboundedReceiver;
-use objc2::rc::autoreleasepool;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-use objc2::{class, msg_send, sel};
+use objc2::{ClassType, class, msg_send, sel};
 use objc2_app_kit::{
-    NSDragOperation, NSFocusRingType, NSTableViewColumnAutoresizingStyle, NSTableViewStyle,
-    NSWindowOrderingMode,
+    NSDragOperation, NSDraggingImageComponent, NSDraggingItem, NSDraggingItemEnumerationOptions,
+    NSDraggingSession, NSFilePromiseReceiver, NSFocusRingType, NSPasteboardItem,
+    NSPasteboardReadingOptionKey, NSTableCellView, NSTableViewColumnAutoresizingStyle,
+    NSTableViewDropOperation, NSTableViewStyle, NSView, NSWindowOrderingMode,
 };
 use objc2_foundation::{
-    NSArray, NSInteger, NSNotFound, NSPoint, NSRect, NSSize, NSString, NSUInteger, NSURL,
+    NSArray, NSCocoaErrorDomain, NSDictionary, NSError, NSFileWriteUnknownError, NSInteger,
+    NSLocalizedDescriptionKey, NSNotFound, NSOperationQueue, NSPoint, NSRect, NSSize, NSString,
+    NSUInteger, NSURL,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_void};
-use std::ptr::{null, null_mut};
+use std::path::Path;
+use std::ptr::{NonNull, null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, Weak};
 
 const DELEGATE_IVAR: &CStr = c"rustduckDelegateCtx";
-const RUSTDUCK_LOCAL_PB_TYPE: &str = "app.rustduck.local-paths";
-const RUSTDUCK_REMOTE_PB_TYPE: &str = "app.rustduck.remote-paths";
+const PROMISE_DELEGATE_IVAR: &CStr = c"rustduckPromiseCtx";
 const NS_VIEW_WIDTH_SIZABLE_MASK: NSUInteger = 2;
 
 static REGISTER_CLASSES: Once = Once::new();
 static DELEGATE_CLASS: AtomicUsize = AtomicUsize::new(0);
 static TABLE_VIEW_CLASS: AtomicUsize = AtomicUsize::new(0);
+static PROMISE_DELEGATE_CLASS: AtomicUsize = AtomicUsize::new(0);
 
 struct SelectionSuppressGuard<'a>(&'a AtomicBool);
 
@@ -63,7 +71,6 @@ struct MacPaneState {
     tab_idx: usize,
     entries_revision: u64,
     remote_protocol: Option<ProtocolKind>,
-    #[allow(dead_code)]
     remote_drag_ctx: Option<RemoteDragContext>,
     current_path: String,
     has_parent: bool,
@@ -113,12 +120,25 @@ impl MacPaneState {
     }
 }
 
+struct RemotePromisePayload {
+    entry: FileEntry,
+    drag_ctx: RemoteDragContext,
+}
+
+struct PromiseDelegateContext {
+    operation_queue: usize,
+    entries: Arc<Mutex<HashMap<String, RemotePromisePayload>>>,
+}
+
 struct HostInner {
     root_ns_view: usize,
     host_ns_view: usize,
     left: MacPaneState,
     right: MacPaneState,
     icon_cache: HashMap<String, usize>,
+    promise_delegate_obj: usize,
+    active_remote_drag_paths: Vec<String>,
+    active_session_promise_ids: Vec<String>,
     events: NativeEventSink,
 }
 
@@ -149,6 +169,9 @@ impl PlatformHost {
                 left: MacPaneState::new(),
                 right: MacPaneState::new(),
                 icon_cache: HashMap::new(),
+                promise_delegate_obj: 0,
+                active_remote_drag_paths: Vec::new(),
+                active_session_promise_ids: Vec::new(),
                 events: NativeEventSink::default(),
             })),
             suppress_selection: Arc::new(AtomicBool::new(false)),
@@ -362,16 +385,20 @@ impl PlatformHost {
     }
 
     pub fn teardown(&self) {
-        let (left_ptrs, right_ptrs, icons) = {
+        let (left_ptrs, right_ptrs, icons, promise_del_ptr) = {
             let mut guard = self.state.lock().unwrap();
             guard.root_ns_view = 0;
             guard.host_ns_view = 0;
             guard.events.close();
             take_mac_teardown_ptrs(&mut guard)
         };
-        if left_ptrs != (0, 0, 0) || right_ptrs != (0, 0, 0) || !icons.is_empty() {
+        if left_ptrs != (0, 0, 0)
+            || right_ptrs != (0, 0, 0)
+            || !icons.is_empty()
+            || promise_del_ptr != 0
+        {
             autoreleasepool(|_| unsafe {
-                teardown_mac_controls(left_ptrs, right_ptrs, icons);
+                teardown_mac_controls(left_ptrs, right_ptrs, icons, promise_del_ptr);
             });
         }
     }
@@ -399,10 +426,10 @@ impl PlatformHost {
             guard.host_ns_view = 0;
             take_mac_teardown_ptrs(&mut guard)
         };
-        if stale.0 != (0, 0, 0) || stale.1 != (0, 0, 0) || !stale.2.is_empty() {
-            unsafe {
-                teardown_mac_controls(stale.0, stale.1, stale.2);
-            }
+        if stale.0 != (0, 0, 0) || stale.1 != (0, 0, 0) || !stale.2.is_empty() || stale.3 != 0 {
+            autoreleasepool(|_| unsafe {
+                teardown_mac_controls(stale.0, stale.1, stale.2, stale.3);
+            });
         }
 
         let root_view = root_view_ptr as *mut AnyObject;
@@ -426,6 +453,7 @@ impl PlatformHost {
                 weak_state,
                 Arc::clone(&self.suppress_selection),
             );
+            let promise_del = create_promise_delegate();
             let mut guard = self.state.lock().unwrap();
             guard.root_ns_view = root_view_ptr;
             guard.host_ns_view = host_view as usize;
@@ -435,13 +463,19 @@ impl PlatformHost {
             guard.right.scroll_view = r_sv as usize;
             guard.right.table_view = r_tv as usize;
             guard.right.delegate_obj = r_del as usize;
+            guard.promise_delegate_obj = promise_del as usize;
         }
     }
 }
 
 fn take_mac_teardown_ptrs(
     inner: &mut HostInner,
-) -> ((usize, usize, usize), (usize, usize, usize), Vec<usize>) {
+) -> (
+    (usize, usize, usize),
+    (usize, usize, usize),
+    Vec<usize>,
+    usize,
+) {
     let take_pane = |pane: &mut MacPaneState| {
         let tup = (pane.scroll_view, pane.table_view, pane.delegate_obj);
         pane.scroll_view = 0;
@@ -454,13 +488,17 @@ fn take_mac_teardown_ptrs(
     let left = take_pane(&mut inner.left);
     let right = take_pane(&mut inner.right);
     let icons: Vec<usize> = inner.icon_cache.drain().map(|(_, ptr)| ptr).collect();
-    (left, right, icons)
+    let promise_del = std::mem::take(&mut inner.promise_delegate_obj);
+    inner.active_remote_drag_paths.clear();
+    inner.active_session_promise_ids.clear();
+    (left, right, icons, promise_del)
 }
 
 unsafe fn teardown_mac_controls(
     left: (usize, usize, usize),
     right: (usize, usize, usize),
     icons: Vec<usize>,
+    promise_del_ptr: usize,
 ) {
     unsafe {
         for (sv_ptr, tv_ptr, del_ptr) in [left, right] {
@@ -486,15 +524,23 @@ unsafe fn teardown_mac_controls(
                 let _: () = msg_send![icon, release];
             }
         }
+        if promise_del_ptr != 0 {
+            let promise_del = promise_del_ptr as *mut AnyObject;
+            let _: () = msg_send![promise_del, release];
+        }
     }
 }
 
 impl Drop for HostInner {
     fn drop(&mut self) {
-        let (left, right, icons) = take_mac_teardown_ptrs(self);
-        if left != (0, 0, 0) || right != (0, 0, 0) || !icons.is_empty() {
+        let (left, right, icons, promise_del_ptr) = take_mac_teardown_ptrs(self);
+        if left != (0, 0, 0)
+            || right != (0, 0, 0)
+            || !icons.is_empty()
+            || promise_del_ptr != 0
+        {
             autoreleasepool(|_| unsafe {
-                teardown_mac_controls(left, right, icons);
+                teardown_mac_controls(left, right, icons, promise_del_ptr);
             });
         }
     }
@@ -589,9 +635,26 @@ fn ensure_objc_classes() {
             menu_needs_update as extern "C" fn(_, Sel, *mut AnyObject),
         );
         del_decl.add_method(
-            sel!(tableView:writeRowsWithIndexes:toPasteboard:),
-            write_rows_to_pasteboard
-                as extern "C" fn(_, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject) -> Bool,
+            sel!(tableView:pasteboardWriterForRow:),
+            pasteboard_writer_for_row
+                as extern "C" fn(_, Sel, *mut AnyObject, NSInteger) -> *mut AnyObject,
+        );
+        del_decl.add_method(
+            sel!(tableView:draggingSession:willBeginAtPoint:forRowIndexes:),
+            dragging_session_will_begin
+                as extern "C" fn(_, Sel, *mut AnyObject, *mut AnyObject, NSPoint, *mut AnyObject),
+        );
+        del_decl.add_method(
+            sel!(tableView:draggingSession:endedAtPoint:operation:),
+            dragging_session_ended
+                as extern "C" fn(
+                    _,
+                    Sel,
+                    *mut AnyObject,
+                    *mut AnyObject,
+                    NSPoint,
+                    NSDragOperation,
+                ),
         );
         del_decl.add_method(
             sel!(tableView:validateDrop:proposedRow:proposedDropOperation:),
@@ -642,6 +705,34 @@ fn ensure_objc_classes() {
         );
         TABLE_VIEW_CLASS.store(
             tv_decl.register() as *const AnyClass as usize,
+            Ordering::Release,
+        );
+
+        let mut promise_decl =
+            ClassBuilder::new(c"RustduckPromiseDelegate", class!(NSObject))
+                .expect("promise delegate class");
+        promise_decl.add_ivar::<*mut c_void>(PROMISE_DELEGATE_IVAR);
+        promise_decl.add_method(
+            sel!(dealloc),
+            promise_delegate_dealloc as extern "C" fn(_, Sel),
+        );
+        promise_decl.add_method(
+            sel!(filePromiseProvider:fileNameForType:),
+            promise_delegate_file_name_for_type
+                as extern "C" fn(_, Sel, *mut AnyObject, *mut AnyObject) -> *mut AnyObject,
+        );
+        promise_decl.add_method(
+            sel!(operationQueueForFilePromiseProvider:),
+            promise_delegate_operation_queue
+                as extern "C" fn(_, Sel, *mut AnyObject) -> *mut AnyObject,
+        );
+        promise_decl.add_method(
+            sel!(filePromiseProvider:writePromiseToURL:completionHandler:),
+            promise_delegate_write_promise_to_url
+                as extern "C" fn(_, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject),
+        );
+        PROMISE_DELEGATE_CLASS.store(
+            promise_decl.register() as *const AnyClass as usize,
             Ordering::Release,
         );
     });
@@ -710,13 +801,22 @@ unsafe fn create_single_mac_table(
         let _: () = msg_send![tv, setMenu: menu];
         let _: *mut AnyObject = msg_send![menu, autorelease];
 
-        // Drag & Drop registration (Finder file URLs + cross-pane local/remote paths)
+        // Drag & Drop registration (Finder file URLs + cross-pane NSFilePromiseProvider)
         let file_url_type = NSString::from_str("public.file-url");
-        let local_pb_type = NSString::from_str(RUSTDUCK_LOCAL_PB_TYPE);
-        let remote_pb_type = NSString::from_str(RUSTDUCK_REMOTE_PB_TYPE);
-        let drag_types =
-            NSArray::from_retained_slice(&[file_url_type, local_pb_type, remote_pb_type]);
+        let base_types = NSArray::from_retained_slice(&[file_url_type]);
+        let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
+        let drag_types = promise_types.arrayByAddingObjectsFromArray(&base_types);
         let _: () = msg_send![tv, registerForDraggedTypes: &*drag_types];
+        let _: () = msg_send![
+            tv,
+            setDraggingSourceOperationMask: NSDragOperation::Copy,
+            forLocal: Bool::YES
+        ];
+        let _: () = msg_send![
+            tv,
+            setDraggingSourceOperationMask: NSDragOperation::Copy,
+            forLocal: Bool::NO
+        ];
 
         let _: () = msg_send![sv, setDocumentView: tv];
         let _: *mut AnyObject = msg_send![tv, autorelease];
@@ -1729,66 +1829,607 @@ extern "C" fn table_menu_for_event(
     unsafe { msg_send![super(this, class!(NSTableView)), menuForEvent: event] }
 }
 
-extern "C" fn write_rows_to_pasteboard(
+unsafe fn set_promise_delegate_ctx_ptr(obj: *mut AnyObject, ctx_ptr: *mut c_void) {
+    let cls = PROMISE_DELEGATE_CLASS.load(Ordering::Acquire) as *const AnyClass;
+    if obj.is_null() || cls.is_null() {
+        return;
+    }
+    unsafe {
+        if let Some(ivar) = (*cls).instance_variable(PROMISE_DELEGATE_IVAR) {
+            *ivar.load_mut::<*mut c_void>(&mut *obj) = ctx_ptr;
+        }
+    }
+}
+
+unsafe fn get_promise_delegate_ctx_ptr(obj: *mut AnyObject) -> *mut c_void {
+    let cls = PROMISE_DELEGATE_CLASS.load(Ordering::Acquire) as *const AnyClass;
+    if obj.is_null() || cls.is_null() {
+        return null_mut();
+    }
+    unsafe {
+        match (*cls).instance_variable(PROMISE_DELEGATE_IVAR) {
+            Some(ivar) => *ivar.load::<*mut c_void>(&*obj),
+            None => null_mut(),
+        }
+    }
+}
+
+unsafe fn get_promise_delegate_ctx<'a>(obj: *mut AnyObject) -> Option<&'a PromiseDelegateContext> {
+    unsafe {
+        let ptr = get_promise_delegate_ctx_ptr(obj);
+        if ptr.is_null() {
+            None
+        } else {
+            Some(&*(ptr as *const PromiseDelegateContext))
+        }
+    }
+}
+
+unsafe fn create_promise_delegate() -> *mut AnyObject {
+    unsafe {
+        let queue = NSOperationQueue::new();
+        queue.setMaxConcurrentOperationCount(4);
+        queue.setName(Some(&NSString::from_str("app.rustduck.file-promise-queue")));
+        let ctx_ptr = Box::into_raw(Box::new(PromiseDelegateContext {
+            operation_queue: Retained::into_raw(queue) as usize,
+            entries: Arc::new(Mutex::new(HashMap::new())),
+        })) as *mut c_void;
+
+        let cls = PROMISE_DELEGATE_CLASS.load(Ordering::Acquire) as *const AnyClass;
+        let obj: *mut AnyObject = msg_send![cls, new];
+        set_promise_delegate_ctx_ptr(obj, ctx_ptr);
+        obj
+    }
+}
+
+unsafe fn promise_id_from_provider(provider: *mut AnyObject) -> Option<String> {
+    if provider.is_null() {
+        return None;
+    }
+    unsafe {
+        let user_info: *mut AnyObject = msg_send![provider, userInfo];
+        if user_info.is_null() {
+            return None;
+        }
+        let is_str: Bool = msg_send![user_info, isKindOfClass: NSString::class()];
+        if !is_str.as_bool() {
+            return None;
+        }
+        let utf8: *const i8 = msg_send![user_info, UTF8String];
+        if utf8.is_null() {
+            return None;
+        }
+        Some(CStr::from_ptr(utf8).to_string_lossy().into_owned())
+    }
+}
+
+extern "C" fn promise_delegate_dealloc(this: *mut AnyObject, _cmd: Sel) {
+    unsafe {
+        let ptr = get_promise_delegate_ctx_ptr(this);
+        if !ptr.is_null() {
+            set_promise_delegate_ctx_ptr(this, null_mut());
+            let boxed = Box::from_raw(ptr as *mut PromiseDelegateContext);
+            if boxed.operation_queue != 0 {
+                let queue = boxed.operation_queue as *mut AnyObject;
+                let _: () = msg_send![queue, release];
+            }
+        }
+        let _: () = msg_send![super(this, class!(NSObject)), dealloc];
+    }
+}
+
+extern "C" fn promise_delegate_file_name_for_type(
     this: *mut AnyObject,
     _cmd: Sel,
-    _tv: *mut AnyObject,
-    row_indexes: *mut AnyObject,
-    pboard: *mut AnyObject,
-) -> Bool {
+    provider: *mut AnyObject,
+    _file_type: *mut AnyObject,
+) -> *mut AnyObject {
     autoreleasepool(|_| unsafe {
-        let Some(ctx) = get_delegate_ctx(this) else {
-            return Bool::NO;
-        };
-        let Some(state) = ctx.state.upgrade() else {
-            return Bool::NO;
-        };
-        if row_indexes.is_null() || pboard.is_null() {
-            return Bool::NO;
-        }
-        let rows = {
-            let guard = state.lock().unwrap();
-            if ctx.is_local {
-                Arc::clone(&guard.left.rows)
-            } else {
-                Arc::clone(&guard.right.rows)
-            }
-        };
-
-        let dragged = collect_mac_paths_from_ns_index_set(row_indexes, &rows);
-        if dragged.is_empty() {
-            return Bool::NO;
-        }
-
-        let _: () = msg_send![pboard, clearContents];
-        let joined = dragged.join("\n");
-        let ns_payload = NSString::from_str(&joined);
-        if ctx.is_local {
-            let urls: Vec<_> = dragged
-                .iter()
-                .map(|p| NSURL::fileURLWithPath(&NSString::from_str(p)))
-                .collect();
-            let arr = NSArray::from_retained_slice(&urls);
-            let _: Bool = msg_send![pboard, writeObjects: &*arr];
-            let pb_type = NSString::from_str(RUSTDUCK_LOCAL_PB_TYPE);
-            let _: Bool = msg_send![pboard, setString: &*ns_payload, forType: &*pb_type];
-        } else {
-            let pb_type = NSString::from_str(RUSTDUCK_REMOTE_PB_TYPE);
-            let _: Bool = msg_send![pboard, setString: &*ns_payload, forType: &*pb_type];
-        }
-        Bool::YES
+        let safe_name = get_promise_delegate_ctx(this)
+            .and_then(|ctx| {
+                let promise_id = promise_id_from_provider(provider)?;
+                let guard = ctx.entries.lock().unwrap();
+                guard
+                    .get(&promise_id)
+                    .and_then(|payload| sanitize_external_drag_component(&payload.entry.name))
+            })
+            .unwrap_or_else(|| "download".to_string());
+        Retained::autorelease_return(NSString::from_str(&safe_name)).cast()
     })
 }
 
-extern "C" fn validate_drop(
-    _this: *mut AnyObject,
+extern "C" fn promise_delegate_operation_queue(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _provider: *mut AnyObject,
+) -> *mut AnyObject {
+    unsafe {
+        let Some(ctx) = get_promise_delegate_ctx(this) else {
+            return null_mut();
+        };
+        if ctx.operation_queue == 0 {
+            return null_mut();
+        }
+        let queue_ptr = ctx.operation_queue as *mut NSOperationQueue;
+        let Some(retained) = Retained::retain(queue_ptr) else {
+            return null_mut();
+        };
+        Retained::autorelease_return(retained).cast()
+    }
+}
+
+extern "C" fn promise_delegate_write_promise_to_url(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    provider: *mut AnyObject,
+    url: *mut AnyObject,
+    completion: *mut AnyObject,
+) {
+    autoreleasepool(|_| unsafe {
+        let invoke_completion = |err_ptr: *mut AnyObject| {
+            if !completion.is_null() {
+                unsafe {
+                    let block = &*(completion as *const DynBlock<dyn Fn(*mut AnyObject)>);
+                    block.call((err_ptr,));
+                }
+            }
+        };
+
+        let make_ns_error = |msg: &str| -> *mut AnyObject {
+            let ns_desc = NSString::from_str(msg);
+            let info = NSDictionary::from_slices(
+                &[NSLocalizedDescriptionKey],
+                &[ns_desc.as_super().as_super()],
+            );
+            let err = unsafe {
+                NSError::errorWithDomain_code_userInfo(
+                    NSCocoaErrorDomain,
+                    NSFileWriteUnknownError,
+                    Some(&info),
+                )
+            };
+            Retained::autorelease_return(err).cast()
+        };
+
+        let Some(ctx) = get_promise_delegate_ctx(this) else {
+            invoke_completion(make_ns_error("Missing file promise delegate context"));
+            return;
+        };
+        if url.is_null() {
+            invoke_completion(make_ns_error("Missing destination URL"));
+            return;
+        }
+        let local_path_ns: *mut AnyObject = msg_send![url, path];
+        let local_path = if local_path_ns.is_null() {
+            String::new()
+        } else {
+            let utf8: *const i8 = msg_send![local_path_ns, UTF8String];
+            if utf8.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(utf8).to_string_lossy().into_owned()
+            }
+        };
+        if local_path.is_empty() {
+            invoke_completion(make_ns_error("Invalid destination file path"));
+            return;
+        }
+
+        let Some(promise_id) = promise_id_from_provider(provider) else {
+            invoke_completion(make_ns_error("Missing file promise identifier"));
+            return;
+        };
+        let payload = ctx.entries.lock().unwrap().remove(&promise_id);
+        let Some(payload) = payload else {
+            invoke_completion(make_ns_error("File promise payload not found"));
+            return;
+        };
+
+        let res = tokio_runtime().block_on(
+            payload.drag_ctx.transfer_manager.download_entry_to_local_path(
+                payload.drag_ctx.backend,
+                payload.entry,
+                Path::new(&local_path),
+                i18n().external_target_finder().to_string(),
+            ),
+        );
+        match res {
+            Ok(()) => invoke_completion(null_mut()),
+            Err(err) => invoke_completion(make_ns_error(&err.to_string())),
+        }
+    });
+}
+
+extern "C" fn pasteboard_writer_for_row(
+    this: *mut AnyObject,
     _cmd: Sel,
     _tv: *mut AnyObject,
-    _info: *mut AnyObject,
-    _row: NSInteger,
+    row: NSInteger,
+) -> *mut AnyObject {
+    autoreleasepool(|_| unsafe {
+        if row < 0 {
+            return null_mut();
+        }
+        let Some(ctx) = get_delegate_ctx(this) else {
+            return null_mut();
+        };
+        let Some(state) = ctx.state.upgrade() else {
+            return null_mut();
+        };
+
+        enum WriterSpec {
+            Local(String),
+            Remote {
+                entry: FileEntry,
+                drag_ctx: RemoteDragContext,
+                promise_del_ptr: usize,
+            },
+        }
+
+        let spec = {
+            let guard = state.lock().unwrap();
+            let pane = if ctx.is_local {
+                &guard.left
+            } else {
+                &guard.right
+            };
+            let Some(row_vm) = pane.rows.get(row as usize) else {
+                return null_mut();
+            };
+            if row_vm.is_parent_row || row_vm.is_bucket || row_vm.path.trim().is_empty() {
+                return null_mut();
+            }
+            if ctx.is_local {
+                WriterSpec::Local(row_vm.path.clone())
+            } else {
+                let Some(Ok(entry)) =
+                    map_row_index_to_entry(row as usize, pane.has_parent, &pane.entries)
+                else {
+                    return null_mut();
+                };
+                if matches!(entry.kind, FileKind::Bucket) {
+                    return null_mut();
+                }
+                let Some(drag_ctx) = pane.remote_drag_ctx.clone() else {
+                    return null_mut();
+                };
+                if guard.promise_delegate_obj == 0 {
+                    return null_mut();
+                }
+                WriterSpec::Remote {
+                    entry: entry.clone(),
+                    drag_ctx,
+                    promise_del_ptr: guard.promise_delegate_obj,
+                }
+            }
+        };
+
+        match spec {
+            WriterSpec::Local(path) => {
+                let url = NSURL::fileURLWithPath(&NSString::from_str(&path));
+                Retained::autorelease_return(url).cast()
+            }
+            WriterSpec::Remote {
+                entry,
+                drag_ctx,
+                promise_del_ptr,
+            } => {
+                let promise_del = promise_del_ptr as *mut AnyObject;
+                let Some(promise_ctx) = get_promise_delegate_ctx(promise_del) else {
+                    return null_mut();
+                };
+                let promise_id = uuid::Uuid::new_v4().to_string();
+                let file_type = if entry.kind.is_dir_like() {
+                    NSString::from_str("public.folder")
+                } else {
+                    NSString::from_str("public.data")
+                };
+                promise_ctx.entries.lock().unwrap().insert(
+                    promise_id.clone(),
+                    RemotePromisePayload { entry, drag_ctx },
+                );
+
+                let provider_alloc: *mut AnyObject = msg_send![class!(NSFilePromiseProvider), alloc];
+                let provider_raw: *mut AnyObject = msg_send![
+                    provider_alloc,
+                    initWithFileType: &*file_type,
+                    delegate: promise_del
+                ];
+                let Some(provider) = Retained::<AnyObject>::from_raw(provider_raw) else {
+                    promise_ctx.entries.lock().unwrap().remove(&promise_id);
+                    return null_mut();
+                };
+                let ns_uuid = NSString::from_str(&promise_id);
+                let _: () = msg_send![&*provider, setUserInfo: &*ns_uuid];
+                state
+                    .lock()
+                    .unwrap()
+                    .active_session_promise_ids
+                    .push(promise_id);
+                Retained::autorelease_return(provider)
+            }
+        }
+    })
+}
+
+extern "C" fn dragging_session_will_begin(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    tv: *mut AnyObject,
+    session: *mut AnyObject,
+    _screen_point: NSPoint,
+    row_indexes: *mut AnyObject,
+) {
+    autoreleasepool(|_| unsafe {
+        let Some(ctx) = get_delegate_ctx(this) else {
+            return;
+        };
+        let Some(state) = ctx.state.upgrade() else {
+            return;
+        };
+        let rows = {
+            let mut guard = state.lock().unwrap();
+            if ctx.is_local {
+                guard.active_remote_drag_paths.clear();
+                Arc::clone(&guard.left.rows)
+            } else {
+                let rows = Arc::clone(&guard.right.rows);
+                guard.active_remote_drag_paths =
+                    collect_mac_paths_from_ns_index_set(row_indexes, &rows);
+                rows
+            }
+        };
+
+        if tv.is_null() || session.is_null() || row_indexes.is_null() {
+            return;
+        }
+        let mut dragged_row_indices = Vec::new();
+        let not_found = NSNotFound as NSUInteger;
+        let mut cur: NSUInteger = msg_send![row_indexes, firstIndex];
+        while cur < rows.len() && cur != not_found && cur != usize::MAX {
+            if rows.get(cur).is_some_and(|r| !r.is_parent_row && !r.is_bucket) {
+                dragged_row_indices.push(cur);
+            }
+            let next: NSUInteger = msg_send![row_indexes, indexGreaterThanIndex: cur];
+            if next <= cur {
+                break;
+            }
+            cur = next;
+        }
+        if dragged_row_indices.is_empty() {
+            return;
+        }
+
+        let Some(tv_view) = Retained::<NSView>::retain(tv.cast::<NSView>()) else {
+            return;
+        };
+        let Some(session_obj) =
+            Retained::<NSDraggingSession>::retain(session.cast::<NSDraggingSession>())
+        else {
+            return;
+        };
+        let classes: Retained<NSArray<AnyClass>> = NSArray::from_slice(&[NSPasteboardItem::class()]);
+        let search_opts: Retained<NSDictionary<NSPasteboardReadingOptionKey, AnyObject>> =
+            NSDictionary::new();
+        let tv_raw = tv;
+        let enum_block: RcBlock<dyn Fn(NonNull<NSDraggingItem>, NSInteger, NonNull<Bool>) + '_> =
+            RcBlock::new(
+                |item: NonNull<NSDraggingItem>, idx: NSInteger, _stop: NonNull<Bool>| unsafe {
+                    if idx < 0 {
+                        return;
+                    }
+                    let Some(&row_idx) = dragged_row_indices.get(idx as usize) else {
+                        return;
+                    };
+                    let cell_view: *mut AnyObject = msg_send![
+                        tv_raw,
+                        viewAtColumn: 0isize,
+                        row: row_idx as NSInteger,
+                        makeIfNecessary: Bool::NO
+                    ];
+                    if cell_view.is_null() {
+                        return;
+                    }
+                    let is_cell: Bool =
+                        msg_send![cell_view, isKindOfClass: NSTableCellView::class()];
+                    if !is_cell.as_bool() {
+                        return;
+                    }
+                    let Some(cell_retained) =
+                        Retained::<NSTableCellView>::retain(cell_view.cast::<NSTableCellView>())
+                    else {
+                        return;
+                    };
+                    let components = cell_retained.draggingImageComponents();
+                    if components.is_empty() {
+                        return;
+                    }
+                    let col0_frame = cell_retained
+                        .convertRect_toView(cell_retained.bounds(), Some(&*tv_view));
+                    let dragging_item = item.as_ref();
+                    dragging_item.setDraggingFrame(col0_frame);
+                    let components_for_provider = components.clone();
+                    let provider_block: RcBlock<
+                        dyn Fn() -> NonNull<NSArray<NSDraggingImageComponent>>,
+                    > = RcBlock::new(move || {
+                        let ptr = Retained::autorelease_return(components_for_provider.clone());
+                        NonNull::new(ptr).expect("NSArray of NSDraggingImageComponent is non-null")
+                    });
+                    dragging_item.setImageComponentsProvider(Some(&provider_block));
+                },
+            );
+        session_obj.enumerateDraggingItemsWithOptions_forView_classes_searchOptions_usingBlock(
+            NSDraggingItemEnumerationOptions::empty(),
+            Some(&*tv_view),
+            &classes,
+            &search_opts,
+            &enum_block,
+        );
+    });
+}
+
+extern "C" fn dragging_session_ended(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _tv: *mut AnyObject,
+    _session: *mut AnyObject,
+    _screen_point: NSPoint,
+    operation: NSDragOperation,
+) {
+    autoreleasepool(|_| unsafe {
+        let Some(ctx) = get_delegate_ctx(this) else {
+            return;
+        };
+        let Some(state) = ctx.state.upgrade() else {
+            return;
+        };
+        let (promise_del_ptr, session_promise_ids) = {
+            let mut guard = state.lock().unwrap();
+            guard.active_remote_drag_paths.clear();
+            (
+                guard.promise_delegate_obj,
+                std::mem::take(&mut guard.active_session_promise_ids),
+            )
+        };
+        if operation == NSDragOperation::None
+            && !session_promise_ids.is_empty()
+            && promise_del_ptr != 0
+            && let Some(promise_ctx) = get_promise_delegate_ctx(promise_del_ptr as *mut AnyObject)
+        {
+            let mut map = promise_ctx.entries.lock().unwrap();
+            for id in &session_promise_ids {
+                map.remove(id);
+            }
+        }
+    });
+}
+
+unsafe fn read_file_urls_from_pasteboard(pboard: *mut AnyObject) -> Vec<String> {
+    let mut source_paths = Vec::new();
+    if pboard.is_null() {
+        return source_paths;
+    }
+    unsafe {
+        let classes: Retained<NSArray<AnyClass>> = NSArray::from_slice(&[NSURL::class()]);
+        let urls: *mut AnyObject =
+            msg_send![pboard, readObjectsForClasses: &*classes, options: null::<AnyObject>()];
+        if !urls.is_null() {
+            let count: NSUInteger = msg_send![urls, count];
+            for i in 0..count {
+                let url: *mut AnyObject = msg_send![urls, objectAtIndex: i];
+                if !url.is_null() {
+                    let is_file: Bool = msg_send![url, isFileURL];
+                    if !is_file.as_bool() {
+                        continue;
+                    }
+                    let path_ns: *mut AnyObject = msg_send![url, path];
+                    if !path_ns.is_null() {
+                        let utf8: *const i8 = msg_send![path_ns, UTF8String];
+                        if !utf8.is_null() {
+                            let p = CStr::from_ptr(utf8).to_string_lossy().to_string();
+                            if !p.is_empty() {
+                                source_paths.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    source_paths
+}
+
+extern "C" fn validate_drop(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    tv: *mut AnyObject,
+    info: *mut AnyObject,
+    row: NSInteger,
     _op: NSUInteger,
 ) -> NSDragOperation {
-    NSDragOperation::Copy
+    autoreleasepool(|_| unsafe {
+        let Some(ctx) = get_delegate_ctx(this) else {
+            return NSDragOperation::None;
+        };
+        let Some(state) = ctx.state.upgrade() else {
+            return NSDragOperation::None;
+        };
+        if tv.is_null() || info.is_null() {
+            return NSDragOperation::None;
+        }
+
+        let dragging_source: *mut AnyObject = msg_send![info, draggingSource];
+        let pboard: *mut AnyObject = msg_send![info, draggingPasteboard];
+
+        let (source_is_local, unwritable_root, hovered_entry, target_row) = {
+            let guard = state.lock().unwrap();
+            let source_is_local = if !dragging_source.is_null()
+                && dragging_source as usize == guard.left.table_view
+            {
+                Some(true)
+            } else if !dragging_source.is_null()
+                && dragging_source as usize == guard.right.table_view
+            {
+                Some(false)
+            } else {
+                None
+            };
+
+            let pane = if ctx.is_local {
+                &guard.left
+            } else {
+                &guard.right
+            };
+            let unwritable_root = is_unwritable_pane_root(
+                ctx.is_local,
+                false,
+                &pane.current_path,
+                pane.remote_protocol,
+                &pane.entries,
+            );
+            let hovered = if row >= 0 {
+                match map_row_index_to_entry(row as usize, pane.has_parent, &pane.entries) {
+                    Some(Ok(e)) => Some(e.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let target_row = if hovered.as_ref().is_some_and(|e| e.kind.is_dir_like()) {
+                row
+            } else {
+                -1isize
+            };
+            (source_is_local, unwritable_root, hovered, target_row)
+        };
+
+        let has_external_files = if source_is_local.is_none() && !pboard.is_null() {
+            let file_url_type = NSString::from_str("public.file-url");
+            let types = NSArray::from_retained_slice(&[file_url_type]);
+            let can_read: Bool = msg_send![pboard, canReadItemWithDataConformingToTypes: &*types];
+            can_read.as_bool()
+        } else {
+            false
+        };
+
+        let accepted = can_accept_pane_drop(
+            ctx.is_local,
+            source_is_local,
+            has_external_files,
+            unwritable_root,
+            hovered_entry.as_ref(),
+        );
+        if accepted {
+            let _: () = msg_send![
+                tv,
+                setDropRow: target_row,
+                dropOperation: NSTableViewDropOperation::On
+            ];
+            NSDragOperation::Copy
+        } else {
+            NSDragOperation::None
+        }
+    })
 }
 
 extern "C" fn accept_drop(
@@ -1809,65 +2450,98 @@ extern "C" fn accept_drop(
         if info.is_null() {
             return Bool::NO;
         }
+        let dragging_source: *mut AnyObject = msg_send![info, draggingSource];
         let pboard: *mut AnyObject = msg_send![info, draggingPasteboard];
-        if pboard.is_null() {
-            return Bool::NO;
+
+        let (
+            source_is_local,
+            unwritable_root,
+            hovered_entry,
+            fast_remote_paths,
+            promise_del_ptr,
+            fast_promise_ids,
+        ) = {
+            let mut guard = state.lock().unwrap();
+            let source_is_local = if !dragging_source.is_null()
+                && dragging_source as usize == guard.left.table_view
+            {
+                Some(true)
+            } else if !dragging_source.is_null()
+                && dragging_source as usize == guard.right.table_view
+            {
+                Some(false)
+            } else {
+                None
+            };
+
+            let pane = if ctx.is_local {
+                &guard.left
+            } else {
+                &guard.right
+            };
+            let unwritable_root = is_unwritable_pane_root(
+                ctx.is_local,
+                false,
+                &pane.current_path,
+                pane.remote_protocol,
+                &pane.entries,
+            );
+            let hovered = if row >= 0 {
+                match map_row_index_to_entry(row as usize, pane.has_parent, &pane.entries) {
+                    Some(Ok(e)) => Some(e.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let (fast_remote_paths, promise_del_ptr, fast_promise_ids) =
+                if ctx.is_local && source_is_local == Some(false) {
+                    (
+                        std::mem::take(&mut guard.active_remote_drag_paths),
+                        guard.promise_delegate_obj,
+                        std::mem::take(&mut guard.active_session_promise_ids),
+                    )
+                } else {
+                    (Vec::new(), 0, Vec::new())
+                };
+            (
+                source_is_local,
+                unwritable_root,
+                hovered,
+                fast_remote_paths,
+                promise_del_ptr,
+                fast_promise_ids,
+            )
+        };
+
+        if !fast_promise_ids.is_empty()
+            && promise_del_ptr != 0
+            && let Some(promise_ctx) = get_promise_delegate_ctx(promise_del_ptr as *mut AnyObject)
+        {
+            let mut map = promise_ctx.entries.lock().unwrap();
+            for id in &fast_promise_ids {
+                map.remove(id);
+            }
         }
 
-        let mut source_paths = Vec::new();
-        if ctx.is_local {
-            let pb_type = NSString::from_str(RUSTDUCK_REMOTE_PB_TYPE);
-            let s: *mut AnyObject = msg_send![pboard, stringForType: &*pb_type];
-            if !s.is_null() {
-                let utf8: *const i8 = msg_send![s, UTF8String];
-                if !utf8.is_null() {
-                    for line in CStr::from_ptr(utf8).to_string_lossy().lines() {
-                        if !line.trim().is_empty() {
-                            source_paths.push(line.to_string());
-                        }
-                    }
-                }
-            }
+        let source_paths = if ctx.is_local && source_is_local == Some(false) {
+            fast_remote_paths
+        } else if !ctx.is_local && !pboard.is_null() {
+            read_file_urls_from_pasteboard(pboard)
         } else {
-            let local_pb_type = NSString::from_str(RUSTDUCK_LOCAL_PB_TYPE);
-            let s: *mut AnyObject = msg_send![pboard, stringForType: &*local_pb_type];
-            if !s.is_null() {
-                let utf8: *const i8 = msg_send![s, UTF8String];
-                if !utf8.is_null() {
-                    for line in CStr::from_ptr(utf8).to_string_lossy().lines() {
-                        if !line.trim().is_empty() {
-                            source_paths.push(line.to_string());
-                        }
-                    }
-                }
-            }
-            if source_paths.is_empty() {
-                let classes: *mut AnyObject =
-                    msg_send![class!(NSArray), arrayWithObject: class!(NSURL)];
-                let urls: *mut AnyObject =
-                    msg_send![pboard, readObjectsForClasses: classes, options: null::<AnyObject>()];
-                if !urls.is_null() {
-                    let count: NSUInteger = msg_send![urls, count];
-                    for i in 0..count {
-                        let url: *mut AnyObject = msg_send![urls, objectAtIndex: i];
-                        if !url.is_null() {
-                            let path_ns: *mut AnyObject = msg_send![url, path];
-                            if !path_ns.is_null() {
-                                let utf8: *const i8 = msg_send![path_ns, UTF8String];
-                                if !utf8.is_null() {
-                                    let p = CStr::from_ptr(utf8).to_string_lossy().to_string();
-                                    if !p.is_empty() {
-                                        source_paths.push(p);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+            Vec::new()
+        };
 
-        if source_paths.is_empty() {
+        let has_external_files = source_is_local.is_none() && !source_paths.is_empty();
+        if source_paths.is_empty()
+            || !can_accept_pane_drop(
+                ctx.is_local,
+                source_is_local,
+                has_external_files,
+                unwritable_root,
+                hovered_entry.as_ref(),
+            )
+        {
             return Bool::NO;
         }
 
@@ -1877,15 +2551,8 @@ extern "C" fn accept_drop(
         } else {
             &guard.right
         };
-        let hovered = if row >= 0 {
-            match map_row_index_to_entry(row as usize, pane.has_parent, &pane.entries) {
-                Some(Ok(e)) => Some(e),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let dest = resolve_drop_destination_dir(&pane.current_path, hovered, ctx.is_local);
+        let dest =
+            resolve_drop_destination_dir(&pane.current_path, hovered_entry.as_ref(), ctx.is_local);
 
         guard.events.push(NativePaneEvent::FilesDropped {
             target_is_local: ctx.is_local,

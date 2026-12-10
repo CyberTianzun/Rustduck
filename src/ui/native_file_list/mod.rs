@@ -1128,6 +1128,96 @@ mod tests {
     }
 
     #[test]
+    fn test_macos_modern_dragging_and_file_promise_invariants() {
+        let macos_src = include_str!("macos.rs");
+
+        assert!(
+            !macos_src.contains("writeRowsWithIndexes:toPasteboard:"),
+            "legacy cell-based drag source writeRowsWithIndexes:toPasteboard: must be removed"
+        );
+        assert!(
+            macos_src.contains("sel!(tableView:pasteboardWriterForRow:)"),
+            "RustduckTableDelegate must register modern tableView:pasteboardWriterForRow:"
+        );
+        assert!(
+            macos_src.contains("sel!(tableView:draggingSession:willBeginAtPoint:forRowIndexes:)"),
+            "RustduckTableDelegate must register tableView:draggingSession:willBeginAtPoint:forRowIndexes:"
+        );
+        assert!(
+            macos_src.contains("sel!(tableView:draggingSession:endedAtPoint:operation:)"),
+            "RustduckTableDelegate must register tableView:draggingSession:endedAtPoint:operation:"
+        );
+        assert!(
+            macos_src.contains("NSFilePromiseProvider"),
+            "macos.rs must vend NSFilePromiseProvider items for remote rows"
+        );
+        assert!(
+            macos_src.contains("NSFilePromiseReceiver::readableDraggedTypes()"),
+            "macos.rs must register NSFilePromiseReceiver::readableDraggedTypes() for cross-pane drags"
+        );
+        assert!(
+            macos_src.contains("sel!(filePromiseProvider:fileNameForType:)"),
+            "RustduckPromiseDelegate must implement filePromiseProvider:fileNameForType:"
+        );
+        assert!(
+            macos_src.contains("sel!(filePromiseProvider:writePromiseToURL:completionHandler:)"),
+            "RustduckPromiseDelegate must implement filePromiseProvider:writePromiseToURL:completionHandler:"
+        );
+        assert!(
+            macos_src.contains("sel!(operationQueueForFilePromiseProvider:)"),
+            "RustduckPromiseDelegate must implement operationQueueForFilePromiseProvider:"
+        );
+        assert!(
+            macos_src.contains("setDropRow:"),
+            "validate_drop must call setDropRow:dropOperation: for Finder-style folder highlighting"
+        );
+        assert!(
+            macos_src.contains("draggingSource"),
+            "validate_drop and accept_drop must inspect [info draggingSource]"
+        );
+        assert!(
+            macos_src.contains("can_accept_pane_drop")
+                && macos_src.contains("is_unwritable_pane_root")
+                && macos_src.contains("sanitize_external_drag_component"),
+            "macos.rs must reuse shared DnD policy and sanitization helpers"
+        );
+
+        let host_inner_block = macos_src
+            .split("struct HostInner {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("HostInner struct must exist in macos.rs");
+        assert!(
+            host_inner_block.contains("promise_delegate_obj: usize")
+                && host_inner_block.contains("active_remote_drag_paths: Vec<String>")
+                && host_inner_block.contains("active_session_promise_ids: Vec<String>"),
+            "HostInner must retain promise_delegate_obj and track active drag paths/promise IDs"
+        );
+
+        let teardown_fn = macos_src
+            .split("unsafe fn teardown_mac_controls(")
+            .nth(1)
+            .and_then(|s| s.split("impl Drop for HostInner").next())
+            .expect("teardown_mac_controls must exist in macos.rs");
+        assert!(
+            teardown_fn.contains("promise_del") && teardown_fn.contains("release]"),
+            "teardown_mac_controls must release retained RustduckPromiseDelegate"
+        );
+
+        let promise_dealloc_fn = macos_src
+            .split("extern \"C\" fn promise_delegate_dealloc(")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .expect("promise_delegate_dealloc must exist in macos.rs");
+        assert!(
+            promise_dealloc_fn.contains("Box::from_raw")
+                && promise_dealloc_fn.contains("PromiseDelegateContext")
+                && promise_dealloc_fn.contains("release]"),
+            "promise_delegate_dealloc must free boxed PromiseDelegateContext and release its NSOperationQueue"
+        );
+    }
+
+    #[test]
     fn test_collect_paths_from_index_set_terminates_on_ns_not_found_and_non_monotonic_index() {
         let entries = sample_entries();
         let rows = build_native_row_models(&entries, true, "..");
