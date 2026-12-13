@@ -3536,4 +3536,366 @@ mod tests {
             let _ = DestroyMenu(hmenu);
         }
     }
+
+    #[test]
+    fn test_pane_drop_target_toggles_drop_description_flags_for_internal_and_external_drags() {
+        use super::super::build_native_row_models;
+        use super::super::windows_dnd::{
+            attach_system_drag_image, build_local_shell_data_object, build_raw_shell_data_object,
+            build_remote_data_object, cf_disable_drag_text, cf_drag_source_helper_flags,
+            cf_drop_description,
+        };
+        use crate::models::FileKind;
+        use std::mem::ManuallyDrop;
+        use windows::Win32::Foundation::POINTL;
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::System::Com::{
+            DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+        };
+        use windows::Win32::System::Memory::{
+            GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+        };
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_NONE, ReleaseStgMedium};
+        use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+        use windows::Win32::UI::Shell::{
+            DROPDESCRIPTION, DROPIMAGE_COPY, DROPIMAGE_INVALID, DSH_ALLOWDROPDESCRIPTIONTEXT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
+        unsafe fn read_u32_fmt(dobj: &IDataObject, cf: u16) -> Option<u32> {
+            let fmt = FORMATETC {
+                cfFormat: cf,
+                ptd: null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            let mut med = unsafe { dobj.GetData(&fmt).ok()? };
+            let hg = unsafe { med.u.hGlobal };
+            let out = if hg.is_invalid() || unsafe { GlobalSize(hg) } < 4 {
+                None
+            } else {
+                let ptr = unsafe { GlobalLock(hg) } as *const u8;
+                let v = if ptr.is_null() {
+                    None
+                } else {
+                    let raw = unsafe { std::slice::from_raw_parts(ptr, 4) };
+                    Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                };
+                let _ = unsafe { GlobalUnlock(hg) };
+                v
+            };
+            unsafe {
+                ReleaseStgMedium(&mut med);
+            }
+            out
+        }
+
+        unsafe fn write_u32_fmt(dobj: &IDataObject, cf: u16, val: u32) {
+            let hg = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4).expect("GlobalAlloc") };
+            let ptr = unsafe { GlobalLock(hg) } as *mut u8;
+            unsafe {
+                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), ptr, 4);
+                let _ = GlobalUnlock(hg);
+            }
+            let fmt = FORMATETC {
+                cfFormat: cf,
+                ptd: null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            let med = STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: hg },
+                pUnkForRelease: ManuallyDrop::new(None),
+            };
+            unsafe {
+                dobj.SetData(&fmt, &med, true).expect("SetData u32");
+            }
+        }
+
+        unsafe fn read_drop_desc_type(dobj: &IDataObject) -> Option<windows::Win32::UI::Shell::DROPIMAGETYPE> {
+            let fmt = FORMATETC {
+                cfFormat: cf_drop_description(),
+                ptd: null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            let mut med = unsafe { dobj.GetData(&fmt).ok()? };
+            let hg = unsafe { med.u.hGlobal };
+            assert!(unsafe { GlobalSize(hg) } >= size_of::<DROPDESCRIPTION>());
+            let ptr = unsafe { GlobalLock(hg) } as *const DROPDESCRIPTION;
+            let desc = unsafe { std::ptr::read_unaligned(ptr) };
+            unsafe {
+                let _ = GlobalUnlock(hg);
+                ReleaseStgMedium(&mut med);
+            }
+            Some(desc.r#type)
+        }
+
+        unsafe {
+            let tmp_dir = tempfile::tempdir().expect("tempdir");
+            let local_file = tmp_dir.path().join("sample.txt");
+            std::fs::write(&local_file, b"hello").expect("write temp file");
+            let dir_str = tmp_dir.path().to_string_lossy().to_string();
+            let file_str = local_file.to_string_lossy().to_string();
+
+            let hinstance = GetModuleHandleW(None).unwrap_or_default();
+            let dummy_parent = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("rustduck_test_tooltip_flag_toggle"),
+                WS_POPUP,
+                0,
+                0,
+                800,
+                400,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .expect("dummy parent HWND");
+            let _ = ShowWindow(dummy_parent, SW_SHOWNOACTIVATE);
+
+            let host = PlatformHost::new();
+            let left_snap = NativePaneSnapshot {
+                tab_idx: 0,
+                is_local: true,
+                remote_protocol: None,
+                remote_drag_ctx: None,
+                current_path: dir_str.clone(),
+                bounds_px: (0, 0, 380, 360),
+                scale_factor: 1.0,
+                visible: true,
+                is_dark: true,
+                sort_col: SortColumn::Name,
+                sort_ascending: true,
+                has_parent: true,
+                entries_revision: 1,
+                rows: Arc::new(build_native_row_models(&[], true, "..")),
+                entries: Arc::new(Vec::new()),
+                selected_paths: Vec::new(),
+            };
+            let right_snap = NativePaneSnapshot {
+                tab_idx: 0,
+                is_local: false,
+                remote_protocol: None,
+                remote_drag_ctx: None,
+                current_path: "/srv/uploads".to_string(),
+                bounds_px: (400, 0, 380, 360),
+                scale_factor: 1.0,
+                visible: true,
+                is_dark: true,
+                sort_col: SortColumn::Name,
+                sort_ascending: true,
+                has_parent: true,
+                entries_revision: 1,
+                rows: Arc::new(build_native_row_models(&[], true, "..")),
+                entries: Arc::new(Vec::new()),
+                selected_paths: Vec::new(),
+            };
+            host.sync_pane_for_parent_hwnd(dummy_parent.0 as isize, &left_snap);
+            host.sync_pane_for_parent_hwnd(dummy_parent.0 as isize, &right_snap);
+
+            let (left_hwnd, right_hwnd) = {
+                let guard = host.state.lock().unwrap();
+                (
+                    HWND(guard.left.hwnd as *mut c_void),
+                    HWND(guard.right.hwnd as *mut c_void),
+                )
+            };
+            let left_target = REGISTERED_DROP_TARGETS.with(|map| {
+                map.borrow()
+                    .get(&(left_hwnd.0 as isize))
+                    .cloned()
+                    .expect("left drop target")
+            });
+            let right_target = REGISTERED_DROP_TARGETS.with(|map| {
+                map.borrow()
+                    .get(&(right_hwnd.0 as isize))
+                    .cloned()
+                    .expect("right drop target")
+            });
+
+            struct DropTestCleanup {
+                left: IDropTarget,
+                right: IDropTarget,
+                host: PlatformHost,
+                parent: HWND,
+            }
+            impl Drop for DropTestCleanup {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = self.left.DragLeave();
+                        let _ = self.right.DragLeave();
+                        self.host.teardown();
+                        let _ = DestroyWindow(self.parent);
+                    }
+                }
+            }
+            let _cleanup = DropTestCleanup {
+                left: left_target.clone(),
+                right: right_target.clone(),
+                host,
+                parent: dummy_parent,
+            };
+
+            let center_screen = |hwnd: HWND| -> POINTL {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let mut pt = POINT {
+                    x: (rc.left + rc.right) / 2,
+                    y: (rc.top + rc.bottom) / 2,
+                };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                POINTL { x: pt.x, y: pt.y }
+            };
+            let pt_left = center_screen(left_hwnd);
+            let pt_right = center_screen(right_hwnd);
+
+            let local_dobj =
+                build_local_shell_data_object(&dir_str, std::slice::from_ref(&file_str))
+                    .expect("local dobj");
+            attach_system_drag_image(
+                HWND::default(),
+                POINT { x: 10, y: 10 },
+                &local_dobj,
+                0,
+                0,
+                "sample.txt",
+                1,
+                0,
+            );
+
+            let remote_dobj = build_remote_data_object(
+                vec![FileEntry {
+                    name: "remote.bin".into(),
+                    path: "/srv/uploads/remote.bin".into(),
+                    kind: FileKind::File,
+                    size: 64,
+                    modified_unix: None,
+                    permissions: None,
+                }],
+                None,
+            );
+            attach_system_drag_image(
+                HWND::default(),
+                POINT { x: 10, y: 10 },
+                &remote_dobj,
+                0,
+                0,
+                "remote.bin",
+                1,
+                0,
+            );
+
+            // Verify both Left->Right->Explorer->Right and Right->Left->Explorer->Left lifecycles
+            for (label, dobj, src_target, src_pt, dst_target, dst_pt) in [
+                ("left_drag", &local_dobj, &left_target, pt_left, &right_target, pt_right),
+                ("right_drag", &remote_dobj, &right_target, pt_right, &left_target, pt_left),
+            ] {
+                // 1. Source pane rejects same-pane drop and keeps external drop text disabled
+                let mut eff = DROPEFFECT_COPY;
+                src_target
+                    .DragEnter(dobj, MODIFIERKEYS_FLAGS(0), src_pt, &mut eff)
+                    .expect("src DragEnter");
+                assert_eq!(eff, DROPEFFECT_NONE);
+                assert_eq!(
+                    read_u32_fmt(dobj, cf_drag_source_helper_flags()).unwrap_or(0),
+                    0,
+                    "{label}: rejected source pane must keep DragSourceHelperFlags == 0"
+                );
+                assert_eq!(
+                    read_u32_fmt(dobj, cf_disable_drag_text()),
+                    Some(1),
+                    "{label}: rejected source pane must set DisableDragText == 1"
+                );
+                src_target.DragLeave().expect("src DragLeave");
+
+                // 2. Opposite pane accepts drop and enables in-process DROPDESCRIPTION text
+                eff = DROPEFFECT_NONE;
+                dst_target
+                    .DragEnter(dobj, MODIFIERKEYS_FLAGS(0), dst_pt, &mut eff)
+                    .expect("dst DragEnter");
+                assert_eq!(eff, DROPEFFECT_COPY);
+                assert_eq!(
+                    read_u32_fmt(dobj, cf_drag_source_helper_flags()),
+                    Some(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32),
+                    "{label}: accepted opposite pane must enable DSH_ALLOWDROPDESCRIPTIONTEXT"
+                );
+                assert_eq!(
+                    read_u32_fmt(dobj, cf_disable_drag_text()),
+                    Some(0),
+                    "{label}: accepted opposite pane must clear DisableDragText to 0"
+                );
+                assert_eq!(read_drop_desc_type(dobj), Some(DROPIMAGE_COPY));
+
+                // 3. DragLeave toward external Windows Explorer disables text flags to prevent Explorer black block
+                dst_target.DragLeave().expect("dst DragLeave to Explorer");
+                assert_eq!(
+                    read_u32_fmt(dobj, cf_drag_source_helper_flags()),
+                    Some(0),
+                    "{label}: DragLeave must clear DragSourceHelperFlags to 0 before Explorer takes over"
+                );
+                assert_eq!(
+                    read_u32_fmt(dobj, cf_disable_drag_text()),
+                    Some(1),
+                    "{label}: DragLeave must set DisableDragText == 1 before Explorer takes over"
+                );
+                assert_eq!(read_drop_desc_type(dobj), Some(DROPIMAGE_INVALID));
+
+                // 4. Round-trip back from Explorer into opposite pane re-enables Copy to xx tooltip
+                eff = DROPEFFECT_NONE;
+                dst_target
+                    .DragEnter(dobj, MODIFIERKEYS_FLAGS(0), dst_pt, &mut eff)
+                    .expect("dst DragEnter round-trip");
+                assert_eq!(eff, DROPEFFECT_COPY);
+                assert_eq!(
+                    read_u32_fmt(dobj, cf_drag_source_helper_flags()),
+                    Some(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32),
+                    "{label}: returning from Explorer into Rustduck must re-enable DSH_ALLOWDROPDESCRIPTIONTEXT"
+                );
+                assert_eq!(
+                    read_u32_fmt(dobj, cf_disable_drag_text()),
+                    Some(0),
+                    "{label}: returning from Explorer into Rustduck must clear DisableDragText to 0"
+                );
+                assert_eq!(read_drop_desc_type(dobj), Some(DROPIMAGE_COPY));
+                dst_target.DragLeave().expect("dst DragLeave final");
+            }
+
+            // 5. External Explorer drag into Right pane and back out must NOT clobber Explorer's DragSourceHelperFlags
+            let ext_dobj =
+                build_raw_shell_data_object(&dir_str, std::slice::from_ref(&file_str))
+                    .expect("external shell dobj");
+            write_u32_fmt(
+                &ext_dobj,
+                cf_drag_source_helper_flags(),
+                DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32,
+            );
+            let mut eff = DROPEFFECT_NONE;
+            right_target
+                .DragEnter(&ext_dobj, MODIFIERKEYS_FLAGS(0), pt_right, &mut eff)
+                .expect("right DragEnter external");
+            assert_eq!(eff, DROPEFFECT_COPY);
+            right_target.DragLeave().expect("right DragLeave external");
+            assert_eq!(
+                read_u32_fmt(&ext_dobj, cf_drag_source_helper_flags()),
+                Some(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32),
+                "external Explorer drag must retain its original DragSourceHelperFlags on DragLeave"
+            );
+            assert_ne!(
+                read_u32_fmt(&ext_dobj, cf_disable_drag_text()),
+                Some(1),
+                "external Explorer drag must not have DisableDragText forced to 1 on DragLeave"
+            );
+
+            drop(left_target);
+            drop(right_target);
+            drop(_cleanup);
+        }
+    }
 }

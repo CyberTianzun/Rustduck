@@ -55,8 +55,8 @@ use windows::Win32::UI::Shell::{
     DSH_ALLOWDROPDESCRIPTIONTEXT, DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE, FD_UNICODE,
     FD_WRITESTIME, FILEDESCRIPTORW, HDROP, IDataObjectAsyncCapability,
     IDataObjectAsyncCapability_Impl, IDataObjectAsyncCapability_Vtbl, IDragSourceHelper,
-    IDragSourceHelper2, IDropTargetHelper, ILClone, ILRemoveLastID, IPersistFolder2,
-    SHCreateDataObject, SHCreateStdEnumFmtEtc, SHDRAGIMAGE, SHParseDisplayName,
+    IDropTargetHelper, ILClone, ILRemoveLastID, IPersistFolder2, SHCreateDataObject,
+    SHCreateStdEnumFmtEtc, SHDRAGIMAGE, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 use windows::core::{BOOL, HRESULT, Interface, PCWSTR, PWSTR, Ref, w};
@@ -307,6 +307,16 @@ pub fn cf_file_contents() -> u16 {
 pub fn cf_drop_description() -> u16 {
     static CF: OnceLock<u16> = OnceLock::new();
     register_clipboard_format_cached(&CF, CFSTR_DROPDESCRIPTION)
+}
+
+pub fn cf_drag_source_helper_flags() -> u16 {
+    static CF: OnceLock<u16> = OnceLock::new();
+    register_clipboard_format_cached(&CF, w!("DragSourceHelperFlags"))
+}
+
+pub fn cf_disable_drag_text() -> u16 {
+    static CF: OnceLock<u16> = OnceLock::new();
+    register_clipboard_format_cached(&CF, w!("DisableDragText"))
 }
 
 unsafe fn read_hglobal_bytes(data_obj: &IDataObject, cf_format: u16) -> Option<Vec<u8>> {
@@ -1736,8 +1746,13 @@ unsafe fn build_fallback_drag_bitmap(
     }
 }
 
-/// Attaches a system drag ghost (`CLSID_DragDropHelper` -> `IDragSourceHelper2`) to `data_obj`,
-/// falling back to a 32-bpp ARGB `SHDRAGIMAGE` bitmap when `InitializeFromWindow` is unavailable.
+/// Attaches a system drag ghost (`CLSID_DragDropHelper` -> `IDragSourceHelper`) to `data_obj`,
+/// falling back to a 32-bpp ARGB `SHDRAGIMAGE` bitmap (`CLR_NONE`) when `InitializeFromWindow` is unavailable.
+///
+/// Note: `DSH_ALLOWDROPDESCRIPTIONTEXT` is intentionally NOT pre-enabled here because Windows 11
+/// `explorer.exe` stamps opaque `0xFF000000` black over transparent `DROPDESCRIPTION` text regions
+/// on non-card cross-process drag images. Instead, `PaneDropTarget` enables `DROPDESCRIPTION` text
+/// only while hovering an accepted Rustduck pane and disables it on `DragLeave`.
 ///
 /// # Safety
 /// Must be called on an OLE-initialized thread with valid Win32 `HWND`, `HIMAGELIST`, and `HFONT`
@@ -1758,9 +1773,6 @@ pub unsafe fn attach_system_drag_image(
     }) else {
         return;
     };
-    if let Ok(helper2) = helper.cast::<IDragSourceHelper2>() {
-        let _ = unsafe { helper2.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32) };
-    }
 
     if !lv_hwnd.0.is_null()
         && unsafe { helper.InitializeFromWindow(Some(lv_hwnd), Some(&pt_client), data_obj) }.is_ok()
@@ -1791,7 +1803,9 @@ pub unsafe fn attach_system_drag_image(
                 y: height / 2,
             },
             hbmpDragImage: hbmp,
-            crColorKey: COLORREF(0x0001_0203),
+            // CLR_NONE (0xFFFF_FFFF) instructs IDragSourceHelper::InitializeFromBitmap to preserve
+            // the 32-bpp DIB's per-pixel alpha channel instead of color-keying.
+            crColorKey: COLORREF(0xFFFF_FFFF),
         };
         if helper.InitializeFromBitmap(&shdi, data_obj).is_err() {
             let _ = DeleteObject(HGDIOBJ(hbmp.0));
@@ -1841,6 +1855,38 @@ pub unsafe fn write_drop_description(
 pub unsafe fn clear_drop_description(data_obj: &IDataObject) {
     unsafe {
         write_drop_description(data_obj, DROPIMAGE_INVALID, "", "");
+    }
+}
+
+unsafe fn set_u32_format(data_obj: &IDataObject, cf_format: u16, value: u32) {
+    let _ = unsafe { set_hglobal_bytes(data_obj, cf_format, &value.to_le_bytes()) };
+}
+
+unsafe fn enable_internal_drop_description(
+    data_obj: &IDataObject,
+    img_type: DROPIMAGETYPE,
+    message: &str,
+    insert: &str,
+) {
+    unsafe {
+        set_u32_format(
+            data_obj,
+            cf_drag_source_helper_flags(),
+            DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32,
+        );
+        set_u32_format(data_obj, cf_disable_drag_text(), 0);
+        write_drop_description(data_obj, img_type, message, insert);
+    }
+}
+
+unsafe fn reset_pane_drop_description(data_obj: &IDataObject) {
+    let is_rustduck_source = read_source_pane_marker(data_obj).is_some();
+    unsafe {
+        if is_rustduck_source {
+            set_u32_format(data_obj, cf_drag_source_helper_flags(), 0);
+            set_u32_format(data_obj, cf_disable_drag_text(), 1);
+        }
+        clear_drop_description(data_obj);
     }
 }
 
@@ -2067,7 +2113,7 @@ impl PaneDropTarget {
             if let Some(dest_dir) = eval.dest_dir.as_deref() {
                 let label = format_drop_target_label(dest_dir);
                 unsafe {
-                    write_drop_description(
+                    enable_internal_drop_description(
                         obj,
                         DROPIMAGE_COPY,
                         i18n().drag_copy_to_template(),
@@ -2076,7 +2122,7 @@ impl PaneDropTarget {
                 }
             } else {
                 unsafe {
-                    clear_drop_description(obj);
+                    reset_pane_drop_description(obj);
                 }
             }
         }
@@ -2155,7 +2201,7 @@ impl IDropTarget_Impl for PaneDropTarget_Impl {
             .and_then(|mut ui| ui.last_data_obj.take());
         if let Some(ref obj) = last_obj {
             unsafe {
-                clear_drop_description(obj);
+                reset_pane_drop_description(obj);
             }
         }
         if let Some(helper) = self.ensure_drop_helper() {
@@ -2180,7 +2226,7 @@ impl IDropTarget_Impl for PaneDropTarget_Impl {
         if pdweffect.is_null() {
             if let Some(ref prev) = cached_obj {
                 unsafe {
-                    clear_drop_description(prev);
+                    reset_pane_drop_description(prev);
                 }
             }
             return Err(E_POINTER.into());
@@ -2188,7 +2234,7 @@ impl IDropTarget_Impl for PaneDropTarget_Impl {
         let Some(data_obj) = pdataobj.as_ref().cloned() else {
             if let Some(ref prev) = cached_obj {
                 unsafe {
-                    clear_drop_description(prev);
+                    reset_pane_drop_description(prev);
                 }
             }
             unsafe {
@@ -2214,7 +2260,7 @@ impl IDropTarget_Impl for PaneDropTarget_Impl {
         };
 
         unsafe {
-            clear_drop_description(&data_obj);
+            reset_pane_drop_description(&data_obj);
             *pdweffect = effect;
         }
         if let Some(helper) = self.ensure_drop_helper() {
@@ -3260,6 +3306,102 @@ mod tests {
                     "hello_dnd.txt",
                     1,
                     0,
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn test_attach_system_drag_image_starts_with_external_drop_text_disabled_and_clr_none() {
+        use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+        use windows::Win32::UI::Shell::DSH_ALLOWDROPDESCRIPTIONTEXT;
+
+        // DragImageBits uses a fixed 24-byte WOW64-compatible wire header (6 x u32:
+        // cx, cy, ptOffset.x, ptOffset.y, truncated hbmp, crColorKey) followed by cx*cy*4 ARGB pixels.
+        const DRAG_IMAGE_BITS_WIRE_HEADER_LEN: usize = 24;
+
+        unsafe fn read_u32_format(dobj: &IDataObject, cf: u16) -> Option<u32> {
+            let bytes = unsafe { read_hglobal_bytes(dobj, cf)? };
+            if bytes.len() < 4 {
+                return None;
+            }
+            Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+
+        run_with_ole(|| unsafe {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let file_path = dir.path().join("local_item.txt");
+            std::fs::write(&file_path, b"payload").expect("write temp file");
+            let parent_str = dir.path().to_string_lossy().to_string();
+            let file_str = file_path.to_string_lossy().to_string();
+
+            let local_dobj =
+                build_local_shell_data_object(&parent_str, std::slice::from_ref(&file_str))
+                    .expect("build_local_shell_data_object");
+            attach_system_drag_image(
+                HWND::default(),
+                POINT { x: 12, y: 12 },
+                &local_dobj,
+                0,
+                0,
+                "local_item.txt",
+                1,
+                0,
+            );
+
+            let remote_dobj = build_remote_data_object(
+                vec![FileEntry {
+                    name: "remote_item.txt".into(),
+                    path: "/srv/remote_item.txt".into(),
+                    kind: FileKind::File,
+                    size: 128,
+                    modified_unix: None,
+                    permissions: None,
+                }],
+                None,
+            );
+            attach_system_drag_image(
+                HWND::default(),
+                POINT { x: 12, y: 12 },
+                &remote_dobj,
+                0,
+                0,
+                "remote_item.txt",
+                1,
+                0,
+            );
+
+            let cf_bits = RegisterClipboardFormatW(w!("DragImageBits")) as u16;
+            assert_ne!(cf_bits, 0);
+
+            for (label, dobj) in [("local", &local_dobj), ("remote", &remote_dobj)] {
+                let dsh_flags =
+                    read_u32_format(dobj, cf_drag_source_helper_flags()).unwrap_or(0);
+                assert_eq!(
+                    dsh_flags & (DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32),
+                    0,
+                    "{label}: attach_system_drag_image must not pre-enable DSH_ALLOWDROPDESCRIPTIONTEXT for external Explorer targets"
+                );
+
+                let bits = read_hglobal_bytes(dobj, cf_bits)
+                    .unwrap_or_else(|| panic!("{label}: DragImageBits must be populated"));
+                assert!(
+                    bits.len() > DRAG_IMAGE_BITS_WIRE_HEADER_LEN,
+                    "{label}: DragImageBits header too small ({})",
+                    bits.len()
+                );
+                let cx = i32::from_le_bytes([bits[0], bits[1], bits[2], bits[3]]);
+                let cy = i32::from_le_bytes([bits[4], bits[5], bits[6], bits[7]]);
+                let cr_color_key = u32::from_le_bytes([bits[20], bits[21], bits[22], bits[23]]);
+                assert_eq!(
+                    bits.len(),
+                    DRAG_IMAGE_BITS_WIRE_HEADER_LEN + (cx as usize) * (cy as usize) * 4,
+                    "{label}: DragImageBits payload size must equal 24-byte header + cx*cy*4 pixels"
+                );
+                assert_eq!(
+                    cr_color_key,
+                    0xFFFF_FFFF,
+                    "{label}: fallback 32-bpp ARGB drag bitmap must pass CLR_NONE (0xFFFFFFFF) color key"
                 );
             }
         });
