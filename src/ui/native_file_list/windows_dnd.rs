@@ -2283,6 +2283,15 @@ impl IDropTarget_Impl for PaneDropTarget_Impl {
     }
 }
 
+/// Serializes tests that exercise `shell32.dll`'s `CLSID_DragDropHelper` (`IDragSourceHelper` /
+/// `IDropTargetHelper`), whose underlying `CDragDropHelper` / `SysDragImage` state in `shell32.dll`
+/// is process-global and designed for a single STA UI thread rather than concurrent test threads.
+#[cfg(test)]
+pub(super) fn lock_shell_drag_drop_helper_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2332,6 +2341,7 @@ mod tests {
     }
 
     fn run_with_ole<F: FnOnce() + Send + 'static>(f: F) {
+        let _dnd_lock = lock_shell_drag_drop_helper_for_test();
         std::thread::spawn(move || {
             let _ole = OleScope::new();
             f();

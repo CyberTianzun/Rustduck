@@ -9,13 +9,13 @@ pub mod workspace;
 
 use crate::models::{FileEntry, FileKind, ProtocolKind};
 use crate::services::preferences::ThemePreference;
-use gpui::{
+use gpui_kit::assets::{AllAssets, IconName};
+use gpui_kit::component::Icon;
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::{
     img, px, rgb, AnyElement, App, AssetSource, Hsla, IntoElement as _, Pixels, SharedString,
     Styled as _, Window, WindowAppearance,
 };
-use gpui_component::theme::{Theme, ThemeMode};
-use gpui_component::Icon;
-use gpui_kit_assets::IconName;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,24 +26,24 @@ const ONEDRIVE_SVG: &[u8] = include_bytes!("../../assets/icons/onedrive.svg");
 const GOOGLE_DRIVE_ICON_PATH: &str = "icons/google_drive.svg";
 const ONEDRIVE_ICON_PATH: &str = "icons/onedrive.svg";
 
-/// Combined asset source providing all `gpui_kit_assets::AllAssets` icons plus Rustduck's
+/// Combined asset source providing all `gpui_kit::assets::AllAssets` icons plus Rustduck's
 /// custom assets: the Rusty Duck brand icon (`"icons/brand_logo.png"`) and the official
 /// multicolor Google Drive / OneDrive logos.
 pub struct RustduckAssets;
 
 impl AssetSource for RustduckAssets {
-    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
         match path {
             "icons/brand_logo.png" => return Ok(Some(Cow::Borrowed(BRAND_LOGO_PNG))),
             GOOGLE_DRIVE_ICON_PATH => return Ok(Some(Cow::Borrowed(GOOGLE_DRIVE_SVG))),
             ONEDRIVE_ICON_PATH => return Ok(Some(Cow::Borrowed(ONEDRIVE_SVG))),
             _ => {}
         }
-        gpui_kit_assets::AllAssets.load(path)
+        AllAssets.load(path)
     }
 
-    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        let mut items = gpui_kit_assets::AllAssets.list(path)?;
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut items = AllAssets.list(path)?;
         if path.is_empty() || path == "icons" {
             items.push("icons/brand_logo.png".into());
             items.push(GOOGLE_DRIVE_ICON_PATH.into());

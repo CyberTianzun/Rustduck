@@ -344,7 +344,7 @@ impl PlatformHost {
         }
     }
 
-    pub fn sync_pane(&self, window: &gpui::Window, snapshot: &NativePaneSnapshot) {
+    pub fn sync_pane(&self, window: &gpui_kit::Window, snapshot: &NativePaneSnapshot) {
         let Ok(raw_handle) = HasWindowHandle::window_handle(window) else {
             return;
         };
@@ -2120,6 +2120,7 @@ mod tests {
 
     #[test]
     fn test_system_icon_cache_resolves_valid_indices_for_dir_and_files() {
+        let _dnd_lock = super::super::windows_dnd::lock_shell_drag_drop_helper_for_test();
         std::thread::spawn(|| {
             let ole_ok = unsafe { OleInitialize(None).is_ok() };
             let mut cache = ShellIconCache::new();
@@ -2141,6 +2142,7 @@ mod tests {
 
     #[test]
     fn test_ole_clipboard_initialized_for_drag_drop_on_fresh_thread() {
+        let _dnd_lock = super::super::windows_dnd::lock_shell_drag_drop_helper_for_test();
         let ok = std::thread::spawn(|| {
             let _host = PlatformHost::new();
             unsafe { windows::Win32::System::Ole::OleGetClipboard().is_ok() }
@@ -2152,6 +2154,7 @@ mod tests {
 
     #[test]
     fn test_platform_host_teardown_releases_weak_state_and_syncs_unlocked() {
+        let _dnd_lock = super::super::windows_dnd::lock_shell_drag_drop_helper_for_test();
         unsafe {
             let hinstance = GetModuleHandleW(None).unwrap_or_default();
             let dummy_parent = CreateWindowExW(
@@ -2206,6 +2209,7 @@ mod tests {
 
     #[test]
     fn test_pidl_guard_frees_allocated_pidls_when_bind_or_parse_fails_early() {
+        let _dnd_lock = super::super::windows_dnd::lock_shell_drag_drop_helper_for_test();
         let tmp = std::env::temp_dir();
         let valid_path = tmp.to_string_lossy().to_string();
         let invalid_path = r"Z:\__rustduck_nonexistent_drive_and_file_99999__".to_string();
@@ -2222,6 +2226,7 @@ mod tests {
 
     #[test]
     fn test_header_custom_draw_renders_light_text_in_dark_mode_on_light_os() {
+        let _dnd_lock = super::super::windows_dnd::lock_shell_drag_drop_helper_for_test();
         use windows::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
             DIB_RGB_COLORS, DeleteDC, SelectObject,
@@ -2355,6 +2360,7 @@ mod tests {
 
     #[test]
     fn test_nm_rclick_defers_context_menu_and_returns_nonzero_without_blocking() {
+        let _dnd_lock = super::super::windows_dnd::lock_shell_drag_drop_helper_for_test();
         use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
 
         unsafe {
@@ -2488,6 +2494,7 @@ mod tests {
 
     #[test]
     fn test_left_to_right_drag_and_drop_emits_files_dropped_for_remote_pane() {
+        let _dnd_lock = super::super::windows_dnd::lock_shell_drag_drop_helper_for_test();
         use super::super::build_native_row_models;
         use super::super::windows_dnd::{
             build_local_shell_data_object, build_remote_data_object, cf_drop_description,
@@ -2989,6 +2996,7 @@ mod tests {
 
     #[test]
     fn test_in_drag_loop_guard_prevents_sync_pane_from_resetting_listview_mid_drag() {
+        let _dnd_lock = super::super::windows_dnd::lock_shell_drag_drop_helper_for_test();
         use super::super::build_native_row_models;
         use crate::models::FileKind;
         use windows::Win32::UI::Controls::LVM_GETITEMCOUNT;
@@ -3083,6 +3091,7 @@ mod tests {
 
     #[test]
     fn test_prepare_pane_drag_syncs_unselected_row_cleanly_and_flag_guard_resets_on_unwind() {
+        let _dnd_lock = super::super::windows_dnd::lock_shell_drag_drop_helper_for_test();
         use super::super::build_native_row_models;
         use crate::models::FileKind;
         use windows::Win32::UI::Controls::LVM_GETITEMSTATE;
@@ -3233,6 +3242,7 @@ mod tests {
 
     #[test]
     fn test_external_shell_drop_and_s3_bucket_root_policy() {
+        let _dnd_lock = super::super::windows_dnd::lock_shell_drag_drop_helper_for_test();
         use super::super::build_native_row_models;
         use super::super::windows_dnd::{
             build_raw_shell_data_object, read_hdrop_paths_from_data_object,
@@ -3539,6 +3549,7 @@ mod tests {
 
     #[test]
     fn test_pane_drop_target_toggles_drop_description_flags_for_internal_and_external_drags() {
+        let _dnd_lock = super::super::windows_dnd::lock_shell_drag_drop_helper_for_test();
         use super::super::build_native_row_models;
         use super::super::windows_dnd::{
             attach_system_drag_image, build_local_shell_data_object, build_raw_shell_data_object,

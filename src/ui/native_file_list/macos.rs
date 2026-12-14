@@ -178,7 +178,7 @@ impl PlatformHost {
         }
     }
 
-    pub fn sync_pane(&self, window: &gpui::Window, snapshot: &NativePaneSnapshot) {
+    pub fn sync_pane(&self, window: &gpui_kit::Window, snapshot: &NativePaneSnapshot) {
         let Ok(raw_handle) = HasWindowHandle::window_handle(window) else {
             return;
         };

@@ -12,12 +12,12 @@ use crate::ui::{
         RustduckWorkspace,
     },
 };
-use gpui::{div, prelude::*, px, AnyElement, Context, IntoElement, MouseButton};
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_component::input::{Input, InputState};
-use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{h_flex, v_flex, Icon, Sizable as _};
-use gpui_kit_assets::IconName;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _};
+use gpui_kit::{div, prelude::*, px, AnyElement, Context, IntoElement, MouseButton};
 use uuid::Uuid;
 
 pub fn render_new_tab_view(
@@ -103,7 +103,7 @@ fn render_favorites_gallery(
         .into_any_element();
 
     v_flex()
-        .w(gpui::relative(0.44))
+        .w(gpui_kit::relative(0.44))
         .h_full()
         .bg(bg_canvas())
         .border_r_1()
@@ -117,7 +117,7 @@ fn render_favorites_gallery(
 fn render_favorites_header(
     tab_idx: usize,
     count: usize,
-    search_input: &gpui::Entity<InputState>,
+    search_input: &gpui_kit::Entity<InputState>,
     cx: &mut Context<RustduckWorkspace>,
 ) -> AnyElement {
     let t = i18n();
@@ -142,7 +142,7 @@ fn render_favorites_header(
                         .child(
                             div()
                                 .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(text_primary())
                                 .child(t.favorites_title()),
                         )
@@ -240,7 +240,7 @@ fn render_favorites_list(
             .child(
                 div()
                     .text_sm()
-                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(text_secondary())
                     .child(t.favorites_empty_title()),
             )
@@ -327,7 +327,7 @@ fn render_bookmark_card(
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(
-            move |this, ev: &gpui::ClickEvent, window, cx| {
+            move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                 cx.stop_propagation();
                 this.load_bookmark_into_form(tab_idx, &bm_select, window, cx);
                 if ev.click_count() >= 2 {
@@ -363,7 +363,7 @@ fn render_bookmark_card(
                                 .child(
                                     div()
                                         .text_sm()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(text_primary())
                                         .child(bm.name.clone()),
                                 )
@@ -454,7 +454,7 @@ fn render_quick_connect_inspector(
     let footer = render_inspector_footer(tab_idx, pending_op, cx);
 
     v_flex()
-        .w(gpui::relative(0.56))
+        .w(gpui_kit::relative(0.56))
         .h_full()
         .bg(bg_panel())
         .child(header)
@@ -614,7 +614,7 @@ fn render_inspector_header(
                         .child(
                             div()
                                 .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(text_primary())
                                 .child(t.inspector_title(has_bookmark)),
                         ),
@@ -668,7 +668,7 @@ fn render_inspector_body(
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(text_secondary())
                         .child(t.label_display_name()),
                 )
@@ -1761,7 +1761,7 @@ fn render_inspector_footer(
 fn field_label(text: &'static str) -> AnyElement {
     div()
         .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_color(text_secondary())
         .child(text)
         .into_any_element()

@@ -10,14 +10,14 @@ use crate::ui::{
     bg_row_hover, bg_row_selected, border_selected, border_strong, border_subtle,
     protocol_icon_element, text_muted, text_primary, text_secondary, PROTOCOL_ICON_XS,
 };
-use gpui::{
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, Sizable as _};
+use gpui_kit::{
     div, img, prelude::*, px, AnyElement, Context, FontWeight, IntoElement, MouseButton,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::Input;
-use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{h_flex, v_flex, Disableable as _, Icon, Sizable as _};
-use gpui_kit_assets::IconName;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SETTINGS_MODAL_WIDTH_PX: f32 = 820.0;
@@ -147,7 +147,7 @@ pub fn render_settings_modal(
         .id("settings-modal-backdrop")
         .absolute()
         .inset_0()
-        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.52))
+        .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.52))
         .flex()
         .items_center()
         .justify_center()
@@ -196,7 +196,7 @@ fn render_sidebar_nav_item(
         })
         .when(!selected, |el| {
             el.border_1()
-                .border_color(gpui::transparent_black())
+                .border_color(gpui_kit::transparent_black())
                 .hover(|s| s.bg(bg_row_hover()))
         })
         .on_click(cx.listener(move |this, _ev, _win, cx| {

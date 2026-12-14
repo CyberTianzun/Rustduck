@@ -12,7 +12,7 @@ impl PlatformHost {
         Self::default()
     }
 
-    pub fn sync_pane(&self, _window: &gpui::Window, _snapshot: &NativePaneSnapshot) {}
+    pub fn sync_pane(&self, _window: &gpui_kit::Window, _snapshot: &NativePaneSnapshot) {}
 
     pub fn hide_all(&self) {}
 

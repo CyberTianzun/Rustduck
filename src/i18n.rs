@@ -22,7 +22,7 @@ pub fn set_current_language(lang: AppLanguage) {
         AppLanguage::EnUs => 1,
     };
     ACTIVE_LANG.store(val, Ordering::Relaxed);
-    gpui_component::set_locale(lang.gpui_locale());
+    gpui_kit::component::set_locale(lang.gpui_locale());
 }
 
 #[derive(Debug, Clone, Copy)]

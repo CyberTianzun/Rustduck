@@ -5,21 +5,21 @@ use crate::ui::{
     accent_amber, accent_blue, accent_red, bg_elevated, bg_panel, border_strong, border_subtle,
     text_muted, text_primary, text_secondary,
 };
-use gpui::{
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::{h_flex, v_flex, Icon, Sizable};
+use gpui_kit::{
     div, prelude::*, px, AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement,
     Styled,
 };
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::Input;
-use gpui_component::{h_flex, v_flex, Icon, Sizable};
-use gpui_kit_assets::IconName;
 
 pub const ACTION_MODAL_WIDTH_PX: f32 = 460.0;
 
 pub fn render_pane_action_modal(
     tab_idx: usize,
     ws: &RustduckWorkspace,
-    cx: &mut gpui::Context<RustduckWorkspace>,
+    cx: &mut gpui_kit::Context<RustduckWorkspace>,
 ) -> Option<AnyElement> {
     let tab = ws.tabs.get(tab_idx)?;
     let (is_local, action) = tab.active_action_modal()?;
@@ -172,7 +172,7 @@ pub fn render_pane_action_modal(
                 .child(
                     div()
                         .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .font_weight(gpui_kit::FontWeight::BOLD)
                         .text_color(text_primary())
                         .child(header_title),
                 ),
@@ -229,7 +229,7 @@ pub fn render_pane_action_modal(
             .id("pane-action-modal-backdrop")
             .absolute()
             .inset_0()
-            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.52))
+            .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.52))
             .flex()
             .items_center()
             .justify_center()
@@ -250,7 +250,7 @@ fn render_delete_modal_body(prompt_text: String, warning_text: &str) -> AnyEleme
         .child(
             div()
                 .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(text_primary())
                 .child(prompt_text),
         )

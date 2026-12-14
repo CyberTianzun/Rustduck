@@ -41,15 +41,15 @@ use crate::ui::{
     bg_elevated, border_subtle, protocol_icon_element, text_muted, text_primary, PROTOCOL_ICON_XS,
 };
 use futures::StreamExt as _;
-use gpui::{
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, Entity, IntoElement, MouseButton, PathPromptOptions,
     Render, Window, div, img, prelude::*, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::InputState;
-use gpui_component::tab::{Tab, TabBar};
-use gpui_component::{Sizable as _, TitleBar, h_flex, v_flex};
-use gpui_kit_assets::IconName;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -1385,9 +1385,11 @@ pub fn detect_newly_completed_transfers(
     (has_active, newly_completed_upload, newly_completed_download)
 }
 
-pub fn workspace_window_options(bounds: gpui::Bounds<gpui::Pixels>) -> gpui::WindowOptions {
+pub fn workspace_window_options(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+) -> gpui_kit::WindowOptions {
     let mut window_options = TitleBar::window_options();
-    window_options.window_bounds = Some(gpui::WindowBounds::Windowed(bounds));
+    window_options.window_bounds = Some(gpui_kit::WindowBounds::Windowed(bounds));
     window_options.focus = true;
     window_options.show = true;
     // Ensure Windows taskbar and Alt+Tab display "Rustduck" while keeping custom borderless titlebar
@@ -1402,8 +1404,8 @@ gpui_kit::actions!(rustduck, [QuitApp]);
 /// Returns the application quit policy. Unlike GPUI's `QuitMode::Default` (which uses
 /// `QuitMode::Explicit` on macOS and leaves a windowless Dock icon), Rustduck always
 /// exits the process when the main/last window closes.
-pub fn preferred_app_quit_mode() -> gpui::QuitMode {
-    gpui::QuitMode::LastWindowClosed
+pub fn preferred_app_quit_mode() -> gpui_kit::QuitMode {
+    gpui_kit::QuitMode::LastWindowClosed
 }
 
 /// Determines whether closing a window should immediately quit the application process.
@@ -1411,12 +1413,15 @@ pub fn should_quit_after_window_closed(is_main_window: bool, remaining_windows: 
     is_main_window || remaining_windows == 0
 }
 
-pub fn macos_quit_keybinding() -> gpui::KeyBinding {
-    gpui::KeyBinding::new("cmd-q", QuitApp, None)
+pub fn macos_quit_keybinding() -> gpui_kit::KeyBinding {
+    gpui_kit::KeyBinding::new("cmd-q", QuitApp, None)
 }
 
-pub fn build_macos_app_menus() -> Vec<gpui::Menu> {
-    vec![gpui::Menu::new("Rustduck").items([gpui::MenuItem::action("Quit Rustduck", QuitApp)])]
+pub fn build_macos_app_menus() -> Vec<gpui_kit::Menu> {
+    vec![
+        gpui_kit::Menu::new("Rustduck")
+            .items([gpui_kit::MenuItem::action("Quit Rustduck", QuitApp)]),
+    ]
 }
 
 pub fn configure_app_lifecycle(cx: &mut App) {
@@ -1431,7 +1436,7 @@ pub fn configure_app_lifecycle(cx: &mut App) {
     }
 }
 
-pub fn register_main_window_close_quit(main_window: gpui::AnyWindowHandle, cx: &mut App) {
+pub fn register_main_window_close_quit(main_window: gpui_kit::AnyWindowHandle, cx: &mut App) {
     let main_window_id = main_window.window_id();
     cx.on_window_closed(move |cx, closed_id| {
         if should_quit_after_window_closed(closed_id == main_window_id, cx.windows().len()) {
@@ -3728,7 +3733,7 @@ impl RustduckWorkspace {
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(text_primary())
                             .child("Rustduck"),
                     ),
@@ -3942,7 +3947,7 @@ impl Render for RustduckWorkspace {
             // Esc while focus is in the GPUI chrome (breadcrumbs, header) —
             // the native lists report their own Esc via CancelPending.
             .when(can_cancel_listing, |root| {
-                root.on_key_down(cx.listener(move |ws, ev: &gpui::KeyDownEvent, window, cx| {
+                root.on_key_down(cx.listener(move |ws, ev: &gpui_kit::KeyDownEvent, window, cx| {
                     if ev.keystroke.key != "escape" || ev.keystroke.modifiers.modified() {
                         return;
                     }
@@ -3979,7 +3984,7 @@ impl Drop for RustduckWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Bounds, Point, px, size};
+    use gpui_kit::{Bounds, Point, px, size};
 
     #[test]
     fn test_workspace_window_options_sets_taskbar_title_and_custom_titlebar() {
@@ -4652,7 +4657,7 @@ mod tests {
     fn test_quit_mode_and_main_window_close_policy_exits_cleanly_on_macos() {
         // On macOS, gpui::QuitMode::Default leaves the app running in the Dock with no window.
         // Rustduck must explicitly use QuitMode::LastWindowClosed across all platforms.
-        assert_eq!(preferred_app_quit_mode(), gpui::QuitMode::LastWindowClosed);
+        assert_eq!(preferred_app_quit_mode(), gpui_kit::QuitMode::LastWindowClosed);
 
         // Closing the main window must always trigger process exit, even if an auxiliary window exists.
         assert!(should_quit_after_window_closed(true, 1));

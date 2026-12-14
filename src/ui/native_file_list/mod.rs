@@ -674,7 +674,7 @@ impl NativeFileListHost {
         }
     }
 
-    pub fn sync_pane(&self, window: &gpui::Window, snapshot: &NativePaneSnapshot) {
+    pub fn sync_pane(&self, window: &gpui_kit::Window, snapshot: &NativePaneSnapshot) {
         self.inner.sync_pane(window, snapshot);
     }
 

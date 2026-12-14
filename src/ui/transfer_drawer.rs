@@ -4,11 +4,11 @@ use crate::ui::{
     accent_amber, accent_blue, accent_green, accent_red, bg_canvas, bg_elevated, bg_panel,
     bg_row_alt, border_subtle, text_muted, text_primary, workspace::RustduckWorkspace,
 };
-use gpui::{div, prelude::*, px, relative, AnyElement, Context, IntoElement};
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{h_flex, v_flex, Icon, Sizable as _};
-use gpui_kit_assets::IconName;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _};
+use gpui_kit::{div, prelude::*, px, relative, AnyElement, Context, IntoElement};
 
 pub fn render_transfer_drawer(
     tasks: &[TransferTask],
@@ -118,7 +118,7 @@ fn render_drawer_header(
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(text_primary())
                                 .child(t.drawer_title()),
                         ),
@@ -167,7 +167,7 @@ fn render_drawer_header(
                     bar.child(
                         div()
                             .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(accent_blue())
                             .child(format!("⚡ {}/s", format_bytes(total_speed))),
                     )
@@ -267,7 +267,7 @@ fn render_transfer_task_row(
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(text_primary())
                         .child(task.file_name.clone()),
                 )

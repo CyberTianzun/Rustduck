@@ -3,7 +3,7 @@
     windows_subsystem = "windows"
 )]
 
-use gpui::{App, AppContext as _, Bounds, px, size};
+use gpui_kit::{App, AppContext as _, Bounds, px, size};
 use rustduck::ui::{
     RustduckAssets,
     workspace::{
@@ -38,12 +38,14 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
         let window_options = workspace_window_options(bounds);
 
-        let (window_handle, _) = gpui_kit::open_window(window_options, cx, |window, cx| {
+        let open_task = gpui_kit::open_window(window_options, cx, |window, cx| {
+            register_main_window_close_quit(window.window_handle(), cx);
             window.activate_window();
             cx.new(|cx| RustduckWorkspace::new(window, cx))
+        });
+        cx.spawn(async move |_| {
+            open_task.await.expect("Failed to open Rustduck window");
         })
-        .expect("Failed to open Rustduck window");
-
-        register_main_window_close_quit(window_handle, cx);
+        .detach();
     });
 }

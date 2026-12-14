@@ -12,17 +12,17 @@ use crate::ui::{
     protocol_icon_element, text_muted, text_primary, workspace::RustduckWorkspace,
     PROTOCOL_ICON_XS,
 };
-use gpui::{
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _};
+use gpui_kit::{
     div, prelude::*, px, relative, AnyElement, App, Bounds, Context, Element, ElementId, Entity,
-    GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Style, Window,
+    GlobalElementId, InspectorElementId, LayoutId, Pixels, Style, Window,
 };
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_component::input::{Input, InputState};
-use gpui_component::progress::Progress;
-use gpui_component::spinner::Spinner;
-use gpui_component::resizable::{h_resizable, resizable_panel};
-use gpui_component::{h_flex, v_flex, Icon, Sizable as _};
-use gpui_kit_assets::IconName;
 use std::sync::Arc;
 
 const DUAL_PANE_MIN_WIDTH_PX: f32 = 180.0;
@@ -326,7 +326,7 @@ fn render_pane_action_header(
                         .truncate()
                         .mr_0p5()
                         .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(text_primary())
                         .child(pane_title),
                 )
@@ -683,14 +683,6 @@ pub struct NativeFileListElement {
     rows: Arc<Vec<NativeRowViewModel>>,
     entries: Arc<Vec<FileEntry>>,
     selected_paths: Vec<String>,
-}
-
-impl IntoElement for NativeFileListElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for NativeFileListElement {
