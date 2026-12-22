@@ -1,23 +1,20 @@
-use chrono::Utc;
-use reqwest::StatusCode;
-use serde::{Deserialize, Serialize};
-use std::time::Duration;
+//! Update checks and in-place self-update, backed by the signed `update-manifest.json`
+//! published with every stable GitHub Release (see the `rustduck-updater` crate).
 
-pub const GITHUB_REPO_OWNER: &str = "CyberTianzun";
-pub const GITHUB_REPO_NAME: &str = "Rustduck";
+use std::path::PathBuf;
+
+use rustduck_updater::{
+    AppKind, AvailableUpdate, CheckConfig, CheckOutcome, DownloadError, DownloadProgress,
+    StagedUpdate, TargetArtifact,
+};
+
+use crate::i18n::i18n;
+
 pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/CyberTianzun/Rustduck/releases";
-pub const GITHUB_LATEST_RELEASE_API_URL: &str =
-    "https://api.github.com/repos/CyberTianzun/Rustduck/releases/latest";
-pub const GITHUB_LATEST_RELEASE_REDIRECT_URL: &str =
-    "https://github.com/CyberTianzun/Rustduck/releases/latest";
 pub const DAILY_UPDATE_CHECK_INTERVAL_SECS: i64 = 86_400;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseInfo {
-    pub version: String,
-    pub tag_name: String,
-    pub html_url: String,
-}
+/// The updater application identity used for manifest target keys and state files.
+pub const UPDATER_APP: AppKind = AppKind::Rustduck;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateCheckState {
@@ -27,340 +24,222 @@ pub enum UpdateCheckState {
     UpToDate {
         checked_at_unix: i64,
     },
-    UpdateAvailable(ReleaseInfo),
+    /// A newer stable release was found in the verified manifest. `can_self_apply` and
+    /// `artifact` say whether it can be downloaded and installed in place on this platform.
+    UpdateAvailable(AvailableUpdate),
     Failed(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SemVer {
-    pub major: u64,
-    pub minor: u64,
-    pub patch: u64,
-    pub prerelease: Option<String>,
+/// Progress of an in-place download + install started from the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateInstallState {
+    #[default]
+    Idle,
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: u64,
+    },
+    /// Download verified and staged; the apply helper is being launched and the app will quit.
+    Installing { version: String },
+    /// The last install attempt (or a previous run's apply helper) failed.
+    Failed(String),
 }
 
-impl SemVer {
-    pub fn to_version_string(&self) -> String {
-        match &self.prerelease {
-            Some(pre) if !pre.is_empty() => {
-                format!("{}.{}.{}-{pre}", self.major, self.minor, self.patch)
-            }
-            _ => format!("{}.{}.{}", self.major, self.minor, self.patch),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct GithubReleasePayload {
-    tag_name: String,
-    #[serde(default)]
-    html_url: String,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    prerelease: bool,
-}
-
-pub fn parse_semver_tag(tag: &str) -> Option<SemVer> {
-    let trimmed = tag.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let without_release = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("release-") {
-        &trimmed[8..]
-    } else {
-        trimmed
-    };
-
-    let without_v = without_release
-        .strip_prefix('v')
-        .or_else(|| without_release.strip_prefix('V'))
-        .unwrap_or(without_release);
-
-    let without_build = without_v.split('+').next().unwrap_or(without_v);
-    let (core, prerelease) = match without_build.split_once('-') {
-        Some((c, pre)) => {
-            if pre.trim().is_empty() {
-                return None;
-            }
-            (c, Some(pre.trim().to_string()))
-        }
-        None => (without_build, None),
-    };
-
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-
-    Some(SemVer {
-        major,
-        minor,
-        patch,
-        prerelease,
-    })
-}
-
-pub fn is_remote_version_newer(current_version: &str, remote_tag: &str) -> bool {
-    let Some(cur) = parse_semver_tag(current_version) else {
-        return false;
-    };
-    let Some(rem) = parse_semver_tag(remote_tag) else {
-        return false;
-    };
-
-    let cur_tuple = (cur.major, cur.minor, cur.patch);
-    let rem_tuple = (rem.major, rem.minor, rem.patch);
-    if rem_tuple != cur_tuple {
-        return rem_tuple > cur_tuple;
-    }
-
-    match (&cur.prerelease, &rem.prerelease) {
-        (None, None) => false,
-        (None, Some(_)) => false,
-        (Some(_), None) => true,
-        (Some(cur_pre), Some(rem_pre)) => rem_pre > cur_pre,
+impl UpdateInstallState {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Downloading { .. } | Self::Installing { .. })
     }
 }
 
-pub fn parse_github_release_json(json_str: &str) -> anyhow::Result<Option<ReleaseInfo>> {
-    let payload: GithubReleasePayload = serde_json::from_str(json_str)?;
-    if payload.draft || payload.prerelease {
-        return Ok(None);
-    }
-
-    let Some(semver) = parse_semver_tag(&payload.tag_name) else {
-        return Ok(None);
-    };
-    if semver.prerelease.is_some() {
-        return Ok(None);
-    }
-
-    let html_url = if payload.html_url.trim().is_empty() {
-        format!("{GITHUB_RELEASES_PAGE_URL}/tag/{}", payload.tag_name.trim())
-    } else {
-        payload.html_url.trim().to_string()
-    };
-
-    Ok(Some(ReleaseInfo {
-        version: semver.to_version_string(),
-        tag_name: payload.tag_name.trim().to_string(),
-        html_url,
-    }))
+/// Everything needed to hand a verified, staged update to the apply helper.
+#[derive(Debug)]
+pub struct PreparedUpdate {
+    pub staged: StagedUpdate,
+    pub target_exe: PathBuf,
+    pub cache_root: PathBuf,
 }
 
-pub fn extract_release_from_redirect_url(final_url: &str) -> Option<ReleaseInfo> {
-    let trimmed = final_url.trim();
-    let (_, after_marker) = trimmed.split_once("/releases/tag/")?;
-    let raw_tag = after_marker
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(after_marker)
-        .trim_matches('/');
-    if raw_tag.is_empty() {
-        return None;
+/// Maps a signed-manifest check outcome to the UI state.
+pub fn state_from_outcome(outcome: CheckOutcome) -> UpdateCheckState {
+    match outcome {
+        // Rustduck has no "skip this version" UI, so nothing is ever skipped; always show it.
+        CheckOutcome::UpdateAvailable { update, .. } => UpdateCheckState::UpdateAvailable(update),
+        CheckOutcome::UpToDate { checked_at, .. } => UpdateCheckState::UpToDate {
+            checked_at_unix: i64::try_from(checked_at).unwrap_or(i64::MAX),
+        },
     }
-
-    let semver = parse_semver_tag(raw_tag)?;
-    if semver.prerelease.is_some() {
-        return None;
-    }
-
-    Some(ReleaseInfo {
-        version: semver.to_version_string(),
-        tag_name: raw_tag.to_string(),
-        html_url: trimmed.to_string(),
-    })
 }
 
-pub fn evaluate_latest_release(
+/// Fetches `update-manifest.json` + `.sig` from the latest GitHub Release, verifies the Ed25519
+/// signature against the compiled-in public key, and selects this platform's artifact.
+pub async fn check_signed_manifest(
     current_version: &str,
-    latest: Option<ReleaseInfo>,
-    checked_at_unix: i64,
-) -> UpdateCheckState {
-    if let Some(info) = latest {
-        if is_remote_version_newer(current_version, &info.tag_name) {
-            return UpdateCheckState::UpdateAvailable(info);
-        }
-    }
-    UpdateCheckState::UpToDate { checked_at_unix }
+    manual: bool,
+) -> anyhow::Result<UpdateCheckState> {
+    let cfg = CheckConfig::for_app(UPDATER_APP, current_version)?;
+    let outcome = rustduck_updater::check_now(&cfg, manual).await?;
+    Ok(state_from_outcome(outcome))
 }
 
-pub async fn check_github_latest_release(current_version: &str) -> anyhow::Result<UpdateCheckState> {
-    let resolved_proxy = crate::storage::proxy::resolve_global_proxy();
-    let ua = format!("Rustduck/{current_version}");
-    let client = crate::storage::proxy::build_http_client_for_proxy(
-        &resolved_proxy,
-        Duration::from_secs(10),
-        Some(&ua),
-    )?;
+/// Checks that the install location is writable, downloads the pinned archive (size + SHA-256
+/// verified), stages it, and re-checks writability. Errors are localized for direct display.
+pub async fn download_and_prepare_update(
+    current_version: &str,
+    update_version: &str,
+    artifact: &TargetArtifact,
+    on_progress: impl Fn(DownloadProgress) + Send + 'static,
+) -> Result<PreparedUpdate, String> {
+    let t = i18n();
+    let preflight = tokio::task::spawn_blocking(|| -> Result<(PathBuf, PathBuf), String> {
+        let t = i18n();
+        let current_exe =
+            std::env::current_exe().map_err(|e| t.update_error_locate_exe(&e.to_string()))?;
+        let target_exe = rustduck_updater::preflight_writable(&current_exe)
+            .map_err(|e| format_download_error(&e))?;
+        let cache_root = rustduck_updater::updates_cache_dir()
+            .map_err(|e| t.update_error_cache_dir(&format!("{e:#}")))?;
+        Ok((target_exe, cache_root))
+    })
+    .await
+    .map_err(|e| t.update_error_other(&format!("preflight task failed: {e}")))?;
+    let (target_exe, cache_root) = preflight?;
 
-    let resp = client
-        .get(GITHUB_LATEST_RELEASE_API_URL)
-        .timeout(Duration::from_secs(10))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await?;
+    let client = rustduck_updater::build_download_http_client(current_version, false)
+        .map_err(|e| t.update_error_other(&format!("{e:#}")))?;
 
-    let now_unix = Utc::now().timestamp();
-    let status = resp.status();
+    // Nothing in the UI cancels a running download; keep the sender alive for the whole
+    // download so the receiver never observes a closed channel.
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let staged = rustduck_updater::download_and_stage(
+        &client,
+        UPDATER_APP,
+        update_version,
+        artifact,
+        &cache_root,
+        cancel_rx,
+        on_progress,
+    )
+    .await
+    .map_err(|e| format_download_error(&e))?;
 
-    if status.is_success() {
-        let body = resp.text().await?;
-        let latest = parse_github_release_json(&body)?;
-        return Ok(evaluate_latest_release(current_version, latest, now_unix));
+    let check_target = target_exe.clone();
+    let post_check = tokio::task::spawn_blocking(move || {
+        rustduck_updater::preflight_writable(&check_target).map_err(|e| format_download_error(&e))
+    })
+    .await
+    .map_err(|e| t.update_error_other(&format!("preflight task failed: {e}")))
+    .and_then(|res| res);
+    if let Err(msg) = post_check {
+        let staging_dir = staged.staging_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging_dir)).await;
+        return Err(msg);
     }
 
-    if status == StatusCode::NOT_FOUND {
-        return Ok(UpdateCheckState::UpToDate {
-            checked_at_unix: now_unix,
-        });
-    }
+    Ok(PreparedUpdate {
+        staged,
+        target_exe,
+        cache_root,
+    })
+}
 
-    if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
-        let redirect_resp = client
-            .get(GITHUB_LATEST_RELEASE_REDIRECT_URL)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await?;
-        if redirect_resp.status().is_success() || redirect_resp.status() == StatusCode::NOT_FOUND {
-            let final_url = redirect_resp.url().as_str();
-            let latest = extract_release_from_redirect_url(final_url);
-            return Ok(evaluate_latest_release(current_version, latest, now_unix));
+/// Best-effort removal of leftovers from a previous self-update. Returns the localized error of
+/// a previous apply that rolled back, if any. Blocking; call off the UI thread.
+pub fn cleanup_after_previous_update() -> Option<String> {
+    let current_exe = std::env::current_exe().ok()?;
+    let cache_root = rustduck_updater::updates_cache_dir().ok()?;
+    let err = rustduck_updater::cleanup_after_start(&current_exe, &cache_root)?;
+    eprintln!("rustduck: previous self-update failed and was rolled back: {err}");
+    Some(i18n().about_update_previous_failed(&err))
+}
+
+pub fn format_download_error(err: &DownloadError) -> String {
+    let t = i18n();
+    match err {
+        DownloadError::NotWritable { path, source } => {
+            t.update_error_not_writable(&path.display().to_string(), &source.to_string())
         }
+        DownloadError::Cancelled => t.update_error_cancelled().to_string(),
+        DownloadError::SizeMismatch { expected, actual } => {
+            t.update_error_size_mismatch(*expected, *actual)
+        }
+        DownloadError::HashMismatch { .. } => t.update_error_hash_mismatch().to_string(),
+        DownloadError::UnsafeArchivePath(entry) => t.update_error_unsafe_path(entry),
+        DownloadError::BinaryNotFound(binary) => t.update_error_binary_not_found(binary),
+        DownloadError::Other(inner) => t.update_error_other(&format!("{inner:#}")),
     }
+}
 
-    anyhow::bail!("GitHub Releases HTTP {status}")
+/// Percentage (0..=100) of a download in progress; 0 when the total is unknown.
+pub fn progress_percent(downloaded: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    let pct = u128::from(downloaded) * 100 / u128::from(total);
+    pct.min(100) as u8
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parse_semver_tag_supports_release_prefix_v_prefix_and_prerelease() {
-        assert_eq!(
-            parse_semver_tag("release-v0.2.1"),
-            Some(SemVer {
-                major: 0,
-                minor: 2,
-                patch: 1,
-                prerelease: None,
-            })
-        );
-        assert_eq!(
-            parse_semver_tag("v1.0.0"),
-            Some(SemVer {
-                major: 1,
-                minor: 0,
-                patch: 0,
-                prerelease: None,
-            })
-        );
-        assert_eq!(
-            parse_semver_tag("0.1.0"),
-            Some(SemVer {
-                major: 0,
-                minor: 1,
-                patch: 0,
-                prerelease: None,
-            })
-        );
-        assert_eq!(
-            parse_semver_tag("release-v1.2.3-rc.1+build42"),
-            Some(SemVer {
-                major: 1,
-                minor: 2,
-                patch: 3,
-                prerelease: Some("rc.1".to_string()),
-            })
-        );
-        assert_eq!(parse_semver_tag("invalid-tag"), None);
-        assert_eq!(parse_semver_tag("v1.2"), None);
+    fn sample_update(can_self_apply: bool) -> AvailableUpdate {
+        AvailableUpdate {
+            version: "0.4.0".to_string(),
+            tag: "v0.4.0".to_string(),
+            pub_date: "2026-12-01T00:00:00Z".to_string(),
+            release_url: "https://github.com/CyberTianzun/Rustduck/releases/tag/v0.4.0".to_string(),
+            notes: String::new(),
+            artifact: None,
+            can_self_apply,
+        }
     }
 
     #[test]
-    fn test_is_remote_version_newer_compares_semver_and_prerelease_accurately() {
-        assert!(is_remote_version_newer("0.1.0", "release-v0.1.1"));
-        assert!(is_remote_version_newer("0.1.0", "v0.2.0"));
-        assert!(is_remote_version_newer("0.1.9", "1.0.0"));
-        assert!(!is_remote_version_newer("0.1.0", "release-v0.1.0"));
-        assert!(!is_remote_version_newer("0.2.0", "v0.1.9"));
-        // Stable is newer than same-version prerelease, but older than next-version stable
-        assert!(!is_remote_version_newer("0.2.0", "release-v0.2.0-rc.1"));
-        assert!(is_remote_version_newer("0.2.0-rc.1", "release-v0.2.0"));
-    }
-
-    #[test]
-    fn test_parse_github_release_json_handles_stable_prerelease_and_draft() {
-        let stable_json = r#"{
-            "tag_name": "release-v0.2.0",
-            "html_url": "https://github.com/CyberTianzun/Rustduck/releases/tag/release-v0.2.0",
-            "draft": false,
-            "prerelease": false
-        }"#;
-        let info = parse_github_release_json(stable_json)
-            .unwrap()
-            .expect("should return ReleaseInfo for stable release");
-        assert_eq!(info.version, "0.2.0");
-        assert_eq!(info.tag_name, "release-v0.2.0");
+    fn test_state_from_outcome_maps_available_and_up_to_date() {
+        let update = sample_update(false);
         assert_eq!(
-            info.html_url,
-            "https://github.com/CyberTianzun/Rustduck/releases/tag/release-v0.2.0"
+            state_from_outcome(CheckOutcome::UpdateAvailable {
+                update: update.clone(),
+                skipped: true,
+            }),
+            UpdateCheckState::UpdateAvailable(update)
         );
-
-        let prerelease_json = r#"{
-            "tag_name": "release-v0.3.0-rc.1",
-            "html_url": "https://github.com/CyberTianzun/Rustduck/releases/tag/release-v0.3.0-rc.1",
-            "draft": false,
-            "prerelease": true
-        }"#;
-        assert_eq!(parse_github_release_json(prerelease_json).unwrap(), None);
-
-        let draft_json = r#"{
-            "tag_name": "v0.3.0",
-            "html_url": "https://github.com/CyberTianzun/Rustduck/releases/tag/v0.3.0",
-            "draft": true,
-            "prerelease": false
-        }"#;
-        assert_eq!(parse_github_release_json(draft_json).unwrap(), None);
-    }
-
-    #[test]
-    fn test_extract_release_from_redirect_url_and_evaluate_state() {
-        let redirected =
-            "https://github.com/CyberTianzun/Rustduck/releases/tag/release-v0.2.5";
-        let info = extract_release_from_redirect_url(redirected).expect("valid tag redirect");
-        assert_eq!(info.version, "0.2.5");
-        assert_eq!(info.tag_name, "release-v0.2.5");
-        assert_eq!(info.html_url, redirected);
-
         assert_eq!(
-            extract_release_from_redirect_url("https://github.com/CyberTianzun/Rustduck/releases"),
-            None
-        );
-
-        let state_newer = evaluate_latest_release("0.1.0", Some(info.clone()), 1700000000);
-        assert_eq!(state_newer, UpdateCheckState::UpdateAvailable(info.clone()));
-
-        let state_same = evaluate_latest_release("0.2.5", Some(info), 1700000000);
-        assert_eq!(
-            state_same,
+            state_from_outcome(CheckOutcome::UpToDate {
+                current_version: "0.3.0".to_string(),
+                checked_at: 1_700_000_000,
+            }),
             UpdateCheckState::UpToDate {
-                checked_at_unix: 1700000000
+                checked_at_unix: 1_700_000_000
             }
         );
+    }
 
-        let state_none = evaluate_latest_release("0.1.0", None, 1700000000);
-        assert_eq!(
-            state_none,
-            UpdateCheckState::UpToDate {
-                checked_at_unix: 1700000000
+    #[test]
+    fn test_progress_percent_and_install_busy() {
+        assert_eq!(progress_percent(0, 0), 0);
+        assert_eq!(progress_percent(50, 200), 25);
+        assert_eq!(progress_percent(300, 200), 100);
+        assert_eq!(progress_percent(u64::MAX, u64::MAX), 100);
+        assert!(!UpdateInstallState::Idle.is_busy());
+        assert!(!UpdateInstallState::Failed("x".into()).is_busy());
+        assert!(
+            UpdateInstallState::Installing {
+                version: "0.4.0".into()
             }
+            .is_busy()
         );
+    }
+
+    #[test]
+    fn test_updater_targets_rustduck_release_manifest() {
+        assert_eq!(UPDATER_APP.id(), "rustduck");
+        let cfg = CheckConfig::for_app(UPDATER_APP, "0.3.0").unwrap();
+        assert!(
+            cfg.manifest_url
+                .contains("/CyberTianzun/Rustduck/releases/latest/")
+        );
+        assert!(!cfg.public_key_b64.is_empty());
     }
 }

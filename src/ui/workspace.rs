@@ -12,7 +12,10 @@ use crate::services::preferences::{
 };
 use crate::services::runtime::tokio_runtime;
 use crate::services::transfer_manager::TransferManager;
-use crate::services::update_checker::{UpdateCheckState, check_github_latest_release};
+use crate::services::update_checker::{
+    PreparedUpdate, UpdateCheckState, UpdateInstallState, check_signed_manifest,
+    cleanup_after_previous_update, download_and_prepare_update,
+};
 use crate::storage::gdrive::{
     authorize_google_drive_in_browser, has_default_gdrive_oauth_credentials,
     validate_gdrive_oauth_config,
@@ -45,7 +48,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, Entity, IntoElement, MouseButton, PathPromptOptions,
     Render, Window, div, img, prelude::*, px,
@@ -1475,6 +1478,7 @@ pub struct RustduckWorkspace {
     pub settings_custom_local_dir_input: Entity<InputState>,
     pub settings_global_proxy_input: Entity<InputState>,
     pub update_state: UpdateCheckState,
+    pub update_install: UpdateInstallState,
     pub seen_completed_transfers: HashSet<Uuid>,
     pub seen_terminal_transfers: HashSet<Uuid>,
     last_window_title: String,
@@ -1545,6 +1549,7 @@ impl RustduckWorkspace {
             settings_custom_local_dir_input,
             settings_global_proxy_input,
             update_state: UpdateCheckState::Idle,
+            update_install: UpdateInstallState::Idle,
             seen_completed_transfers: HashSet::new(),
             seen_terminal_transfers: HashSet::new(),
             last_window_title: String::new(),
@@ -1552,6 +1557,7 @@ impl RustduckWorkspace {
         ws.refresh_local_pane(0, window, cx);
         ws.start_transfer_watcher(cx);
         ws.start_native_event_watcher(window, cx);
+        ws.start_previous_update_cleanup(cx);
         ws.start_daily_update_checker(cx);
         cx.on_app_quit(|ws, _cx| {
             ws.release_all_resources();
@@ -1639,8 +1645,12 @@ impl RustduckWorkspace {
     }
 
     pub fn trigger_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if matches!(self.update_state, UpdateCheckState::Checking) {
+        if matches!(self.update_state, UpdateCheckState::Checking) || self.update_install.is_busy()
+        {
             return;
+        }
+        if manual {
+            self.update_install = UpdateInstallState::Idle;
         }
         let previous_available = match &self.update_state {
             UpdateCheckState::UpdateAvailable(info) => Some(info.clone()),
@@ -1651,7 +1661,7 @@ impl RustduckWorkspace {
 
         let (tx, rx) = futures::channel::oneshot::channel();
         tokio_runtime().spawn(async move {
-            let res = check_github_latest_release(APP_VERSION).await;
+            let res = check_signed_manifest(APP_VERSION, manual).await;
             let _ = tx.send(res);
         });
 
@@ -1667,7 +1677,7 @@ impl RustduckWorkspace {
                         Err(err) => {
                             if manual {
                                 ws.update_state = UpdateCheckState::Failed(
-                                    format_single_line_status(&err.to_string()),
+                                    format_single_line_status(&format!("{err:#}")),
                                 );
                             } else if let Some(prev) = previous_available {
                                 ws.update_state = UpdateCheckState::UpdateAvailable(prev);
@@ -1677,6 +1687,142 @@ impl RustduckWorkspace {
                         }
                     }
                     cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Handles a click on an "update available" button: installs in place when the verified
+    /// manifest has an artifact for this platform, otherwise opens the GitHub Release page.
+    pub fn start_update_install(&mut self, cx: &mut Context<Self>) {
+        if self.update_install.is_busy() {
+            return;
+        }
+        let UpdateCheckState::UpdateAvailable(update) = &self.update_state else {
+            return;
+        };
+        let update = update.clone();
+        let artifact = match (&update.artifact, update.can_self_apply) {
+            (Some(artifact), true) => artifact.clone(),
+            _ => {
+                Self::open_url_in_browser(&update.release_url);
+                return;
+            }
+        };
+
+        self.update_install = UpdateInstallState::Downloading {
+            version: update.version.clone(),
+            downloaded: 0,
+            total: artifact.size,
+        };
+        cx.notify();
+
+        let (progress_tx, mut progress_rx) =
+            futures::channel::mpsc::unbounded::<rustduck_updater::DownloadProgress>();
+        let (result_tx, result_rx) = futures::channel::oneshot::channel();
+        let version = update.version.clone();
+        tokio_runtime().spawn(async move {
+            let last_sent = std::sync::atomic::AtomicU64::new(0);
+            let res = download_and_prepare_update(APP_VERSION, &version, &artifact, move |p| {
+                let prev = last_sent.load(std::sync::atomic::Ordering::Relaxed);
+                if p.downloaded >= p.total || p.downloaded.saturating_sub(prev) >= 256 * 1024 {
+                    last_sent.store(p.downloaded, std::sync::atomic::Ordering::Relaxed);
+                    let _ = progress_tx.unbounded_send(p);
+                }
+            })
+            .await;
+            let _ = result_tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some(progress) = progress_rx.next().await {
+                let alive = this.update(cx, |ws, cx| {
+                    if let UpdateInstallState::Downloading {
+                        downloaded, total, ..
+                    } = &mut ws.update_install
+                    {
+                        *downloaded = progress.downloaded;
+                        *total = progress.total;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let release_url = update.release_url.clone();
+        cx.spawn(async move |this, cx| {
+            let result = result_rx
+                .await
+                .unwrap_or_else(|_| Err(i18n().update_error_other("update task was dropped")));
+            let _ = this.update(cx, |ws, cx| {
+                ws.finish_update_install(update.version, release_url, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_update_install(
+        &mut self,
+        version: String,
+        release_url: String,
+        result: Result<PreparedUpdate, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = result.and_then(|prepared| {
+            self.update_install = UpdateInstallState::Installing {
+                version: version.clone(),
+            };
+            rustduck_updater::spawn_apply_helper(
+                &prepared.staged,
+                &prepared.target_exe,
+                &prepared.cache_root,
+            )
+            .map_err(|err| {
+                let staging_dir = prepared.staged.staging_dir.clone();
+                std::thread::spawn(move || {
+                    let _ = std::fs::remove_dir_all(staging_dir);
+                });
+                i18n().update_error_other(&format!("{err:#}"))
+            })
+        });
+        match outcome {
+            Ok(()) => {
+                // The detached helper waits for this process to exit, swaps in the new
+                // version and relaunches it.
+                cx.notify();
+                cx.quit();
+            }
+            Err(msg) => {
+                eprintln!("rustduck: self-update failed: {msg}");
+                self.update_install = UpdateInstallState::Failed(
+                    i18n().about_update_install_failed(&format_single_line_status(&msg)),
+                );
+                cx.notify();
+                Self::open_url_in_browser(&release_url);
+            }
+        }
+    }
+
+    /// Removes leftovers of a previous self-update off the UI thread and surfaces a rollback error
+    /// (if the last apply failed) in the updates card.
+    fn start_previous_update_cleanup(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        tokio_runtime().spawn_blocking(move || {
+            let _ = tx.send(cleanup_after_previous_update());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(msg)) = rx.await {
+                let _ = this.update(cx, |ws, cx| {
+                    if !ws.update_install.is_busy() {
+                        ws.update_install =
+                            UpdateInstallState::Failed(format_single_line_status(&msg));
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -3790,16 +3936,21 @@ impl RustduckWorkspace {
                     _ => None,
                 },
                 |el, info| {
-                    let url = info.html_url.clone();
+                    let tooltip = if info.can_self_apply {
+                        t.titlebar_update_badge_tooltip_self_apply(&info.version)
+                    } else {
+                        t.titlebar_update_badge_tooltip(&info.version)
+                    };
                     el.child(
                         Button::new("top-update-available-btn")
                             .xsmall()
                             .primary()
                             .icon(IconName::Download)
                             .label(t.titlebar_update_badge_label(&info.version))
-                            .tooltip(t.titlebar_update_badge_tooltip(&info.version))
-                            .on_click(cx.listener(move |_this, _ev, _window, _cx| {
-                                Self::open_url_in_browser(&url);
+                            .tooltip(tooltip)
+                            .disabled(self.update_install.is_busy())
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.start_update_install(cx);
                             })),
                     )
                 },

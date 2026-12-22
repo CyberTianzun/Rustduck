@@ -99,9 +99,30 @@ jobs:
           RUSTDUCK_ONEDRIVE_CLIENT_SECRET: ${{ secrets.RUSTDUCK_ONEDRIVE_CLIENT_SECRET || vars.RUSTDUCK_ONEDRIVE_CLIENT_SECRET }}
         run: cargo build --release --target ${{ matrix.target }}
 
+      # Developer ID 签名 + 公证:证书导入临时 keychain,变量经 $GITHUB_ENV 传给 bundle-macos.sh。
+      # 正式 tag 必须签名公证(否则 macOS 自动更新会拒绝安装);手动试跑缺凭据时退回 ad-hoc。
+      - name: Set up macOS signing
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          REQUIRE_SIGNING: ${{ github.ref_type == 'tag' }}
+        run: bash ./scripts/setup-macos-signing.sh
+
       - name: Bundle desktop (macOS)
         if: runner.os == 'macOS'
         run: bash ./scripts/bundle-macos.sh ${{ matrix.target }}
+
+      - name: Clean up macOS signing
+        if: always() && runner.os == 'macOS'
+        run: |
+          if [ -n "${MACOS_SIGN_KEYCHAIN:-}" ]; then
+            security delete-keychain "$MACOS_SIGN_KEYCHAIN" || true
+          fi
+          rm -f -- "${APPLE_API_KEY_PATH:-}"
 
       - name: Bundle desktop (Windows)
         if: runner.os == 'Windows'
@@ -116,8 +137,9 @@ jobs:
           mkdir -p dist
           if [ "${{ runner.os }}" = "macOS" ]; then
             archive="rustduck-${VERSION}-${{ matrix.target }}.zip"
-            # ditto 保留 .app 的权限位和扩展属性,比 zip -r 可靠
-            ditto -c -k --keepParent target/bundle/Rustduck.app "dist/$archive"
+            # bundle-macos.sh 已用 ditto 打好(已签名、公证并 staple 的)Rustduck.app;
+            # 这个 zip 同时是用户下载包和 update-manifest.json 里的自动更新包
+            cp target/bundle/Rustduck.zip "dist/$archive"
           else
             archive="rustduck-${VERSION}-${{ matrix.target }}.tar.gz"
             tar -czf "dist/$archive" -C "target/${{ matrix.target }}/release" rustduck
@@ -151,14 +173,58 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository for manifest signing
+        if: needs.prepare.outputs.prerelease != 'true'
+        uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      # 先把 GitHub 自动生成的 release notes 写到文件:既用作 Release 正文,
+      # 也写进签名的 update-manifest.json(应用内更新提示)
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f "tag_name=$GITHUB_REF_NAME" \
+            --jq .body > "$RUNNER_TEMP/release-notes.md"
+      - name: Setup Rust toolchain for manifest-tool
+        if: needs.prepare.outputs.prerelease != 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust dependencies for manifest-tool
+        if: needs.prepare.outputs.prerelease != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-manifest-tool
+      # 只给正式版生成 update-manifest.json(+ .sig):应用从 releases/latest/download/ 拉取,
+      # 用编译进程序的 Ed25519 公钥校验后才会下载安装
+      - name: Build and sign update manifest
+        if: needs.prepare.outputs.prerelease != 'true'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UPDATER_SIGNING_KEY:-}" ]; then
+            echo "::error::Missing UPDATER_SIGNING_KEY secret required for stable release manifest signing"
+            exit 1
+          fi
+          cargo run --release --locked -p rustduck-updater --bin manifest-tool -- build-and-sign \
+            --dist dist \
+            --version "${VERSION#v}" \
+            --tag "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --out-manifest dist/update-manifest.json \
+            --out-sig dist/update-manifest.json.sig
+          cargo run --release --locked -p rustduck-updater --bin manifest-tool -- verify \
+            --manifest dist/update-manifest.json \
+            --sig dist/update-manifest.json.sig
       - uses: softprops/action-gh-release@v2
         with:
           name: ${{ needs.prepare.outputs.version }}
           prerelease: ${{ needs.prepare.outputs.prerelease }}
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
           fail_on_unmatched_files: true
           files: dist/*

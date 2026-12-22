@@ -3,7 +3,7 @@ use crate::models::ProtocolKind;
 use crate::services::preferences::{
     AppLanguage, GlobalProxyMode, LocalStartupDirMode, S3UploadAcl, ThemePreference,
 };
-use crate::services::update_checker::UpdateCheckState;
+use crate::services::update_checker::{UpdateCheckState, UpdateInstallState, progress_percent};
 use crate::ui::workspace::RustduckWorkspace;
 use crate::ui::{
     accent_amber, accent_blue, accent_green, accent_red, bg_canvas, bg_elevated, bg_panel,
@@ -873,7 +873,8 @@ fn render_about_settings(
         UpdateCheckState::UpdateAvailable(info) => Some(info.clone()),
         _ => None,
     };
-    let (status_icon, status_icon_col, status_text, status_text_col) = match &ws.update_state {
+    let install_busy = ws.update_install.is_busy();
+    let check_status = match &ws.update_state {
         UpdateCheckState::Idle => (
             IconName::Info,
             accent_blue(),
@@ -895,7 +896,11 @@ fn render_about_settings(
         UpdateCheckState::UpdateAvailable(info) => (
             IconName::Download,
             accent_blue(),
-            t.about_update_available(&info.version),
+            if info.can_self_apply {
+                t.about_update_available_self_apply(&info.version)
+            } else {
+                t.about_update_available(&info.version)
+            },
             accent_blue(),
         ),
         UpdateCheckState::Failed(err) => (
@@ -904,6 +909,29 @@ fn render_about_settings(
             t.about_update_failed(err),
             accent_red(),
         ),
+    };
+    // An in-progress or failed install takes precedence over the last check result.
+    let (status_icon, status_icon_col, status_text, status_text_col) = match &ws.update_install {
+        UpdateInstallState::Idle => check_status,
+        UpdateInstallState::Downloading {
+            version,
+            downloaded,
+            total,
+        } => (
+            IconName::Download,
+            accent_amber(),
+            t.about_update_downloading(version, progress_percent(*downloaded, *total)),
+            text_secondary(),
+        ),
+        UpdateInstallState::Installing { version } => (
+            IconName::RefreshCw,
+            accent_amber(),
+            t.about_update_installing(version),
+            text_secondary(),
+        ),
+        UpdateInstallState::Failed(msg) => {
+            (IconName::Info, accent_red(), msg.clone(), accent_red())
+        }
     };
 
     let updates_card = v_flex()
@@ -931,15 +959,20 @@ fn render_about_settings(
                         .gap_1p5()
                         .items_center()
                         .when_some(available_release, |el, info| {
-                            let url = info.html_url.clone();
+                            let label = if info.can_self_apply {
+                                t.about_install_update_btn(&info.version)
+                            } else {
+                                t.about_download_update_btn(&info.version)
+                            };
                             el.child(
                                 Button::new("about-download-update-btn")
                                     .xsmall()
                                     .primary()
                                     .icon(IconName::Download)
-                                    .label(t.about_download_update_btn(&info.version))
-                                    .on_click(cx.listener(move |_this, _ev, _win, _cx| {
-                                        RustduckWorkspace::open_url_in_browser(&url);
+                                    .label(label)
+                                    .disabled(install_busy)
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        this.start_update_install(cx);
                                     })),
                             )
                         })
@@ -949,7 +982,7 @@ fn render_about_settings(
                                 .secondary()
                                 .icon(IconName::RefreshCw)
                                 .label(t.about_check_update_btn(is_checking))
-                                .disabled(is_checking)
+                                .disabled(is_checking || install_busy)
                                 .on_click(cx.listener(|this, _ev, _win, cx| {
                                     this.trigger_update_check(true, cx);
                                 })),

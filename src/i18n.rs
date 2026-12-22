@@ -494,6 +494,137 @@ impl I18n {
         }
     }
 
+    // --- Self-update (download & install) ---
+    pub fn about_update_available_self_apply(&self, new_version: &str) -> String {
+        if self.is_zh() {
+            format!("发现新版本 v{new_version}，点击即可自动下载并安装")
+        } else {
+            format!("New version v{new_version} available — click to download and install")
+        }
+    }
+
+    pub fn about_install_update_btn(&self, version: &str) -> String {
+        if self.is_zh() {
+            format!("下载并安装 v{version}")
+        } else {
+            format!("Install v{version}")
+        }
+    }
+
+    pub fn titlebar_update_badge_tooltip_self_apply(&self, version: &str) -> String {
+        if self.is_zh() {
+            format!("发现新版本 v{version}，点击自动下载安装并重启 Rustduck")
+        } else {
+            format!("New version v{version} available — click to download, install and restart")
+        }
+    }
+
+    pub fn about_update_downloading(&self, version: &str, percent: u8) -> String {
+        if self.is_zh() {
+            format!("正在下载 v{version}... {percent}%")
+        } else {
+            format!("Downloading v{version}... {percent}%")
+        }
+    }
+
+    pub fn about_update_installing(&self, version: &str) -> String {
+        if self.is_zh() {
+            format!("v{version} 已下载并校验，正在安装并重启 Rustduck...")
+        } else {
+            format!("v{version} downloaded and verified — installing and restarting Rustduck...")
+        }
+    }
+
+    pub fn about_update_install_failed(&self, err: &str) -> String {
+        if self.is_zh() {
+            format!("自动更新失败: {err}（已改为打开 GitHub Release 页面）")
+        } else {
+            format!("Automatic update failed: {err} (opened the GitHub Release page instead)")
+        }
+    }
+
+    pub fn about_update_previous_failed(&self, err: &str) -> String {
+        if self.is_zh() {
+            format!("上次自动更新失败，已回滚到当前版本: {err}")
+        } else {
+            format!("The previous automatic update failed and was rolled back: {err}")
+        }
+    }
+
+    pub fn update_error_locate_exe(&self, err: &str) -> String {
+        if self.is_zh() {
+            format!("无法定位当前可执行文件: {err}")
+        } else {
+            format!("Could not locate the current executable: {err}")
+        }
+    }
+
+    pub fn update_error_cache_dir(&self, err: &str) -> String {
+        if self.is_zh() {
+            format!("无法定位更新缓存目录: {err}")
+        } else {
+            format!("Could not locate the update cache directory: {err}")
+        }
+    }
+
+    pub fn update_error_not_writable(&self, path: &str, err: &str) -> String {
+        if self.is_zh() {
+            format!("安装目录不可写 ({path}): {err}")
+        } else {
+            format!("The installation directory is not writable ({path}): {err}")
+        }
+    }
+
+    pub fn update_error_cancelled(&self) -> &'static str {
+        if self.is_zh() {
+            "已取消下载"
+        } else {
+            "Download cancelled"
+        }
+    }
+
+    pub fn update_error_size_mismatch(&self, expected: u64, actual: u64) -> String {
+        if self.is_zh() {
+            format!("安装包大小校验失败（预期 {expected} 字节，实际 {actual} 字节）")
+        } else {
+            format!(
+                "Downloaded archive size mismatch (expected {expected} bytes, got {actual} bytes)"
+            )
+        }
+    }
+
+    pub fn update_error_hash_mismatch(&self) -> &'static str {
+        if self.is_zh() {
+            "安装包 SHA-256 校验失败，文件可能已损坏或被篡改"
+        } else {
+            "Downloaded archive failed SHA-256 verification; it may be corrupted or tampered with"
+        }
+    }
+
+    pub fn update_error_unsafe_path(&self, entry: &str) -> String {
+        if self.is_zh() {
+            format!("更新包包含不安全的路径: {entry}")
+        } else {
+            format!("Update archive contains an unsafe entry path: {entry}")
+        }
+    }
+
+    pub fn update_error_binary_not_found(&self, binary: &str) -> String {
+        if self.is_zh() {
+            format!("更新包中未找到 {binary}")
+        } else {
+            format!("{binary} was not found in the update archive")
+        }
+    }
+
+    pub fn update_error_other(&self, err: &str) -> String {
+        if self.is_zh() {
+            format!("下载或安装更新失败: {err}")
+        } else {
+            format!("Failed to download or install the update: {err}")
+        }
+    }
+
     // --- Form Placeholders ---
     pub fn placeholder_search_bookmarks(&self) -> &'static str {
         if self.is_zh() {
@@ -2145,6 +2276,26 @@ mod tests {
         assert!(en.about_update_available("0.2.0").contains("v0.2.0"));
         assert_eq!(zh.titlebar_update_badge_label("0.2.0"), "新版本 v0.2.0");
         assert_eq!(en.titlebar_update_badge_label("0.2.0"), "Update v0.2.0");
+        assert_eq!(zh.about_install_update_btn("0.4.0"), "下载并安装 v0.4.0");
+        assert_eq!(en.about_install_update_btn("0.4.0"), "Install v0.4.0");
+        assert_eq!(
+            zh.about_update_downloading("0.4.0", 42),
+            "正在下载 v0.4.0... 42%"
+        );
+        assert_eq!(
+            en.about_update_downloading("0.4.0", 42),
+            "Downloading v0.4.0... 42%"
+        );
+        assert!(zh.about_update_installing("0.4.0").contains("v0.4.0"));
+        assert!(en.about_update_install_failed("boom").contains("boom"));
+        assert!(
+            zh.update_error_not_writable("/Applications", "denied")
+                .contains("/Applications")
+        );
+        assert!(
+            en.update_error_size_mismatch(1, 2)
+                .contains("expected 1 bytes")
+        );
         assert_eq!(
             zh.local_dir_mode_title(LocalStartupDirMode::RememberLast),
             "记住上次目录"

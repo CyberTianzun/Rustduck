@@ -25,6 +25,12 @@ pub fn configure_native_child_hosting_env() {
 }
 
 fn main() {
+    // Self-update helper mode (`--apply-update ...`): swap in the staged update, relaunch, exit.
+    // Must run before any UI/runtime initialization.
+    if let Some(code) = rustduck_updater::apply::try_run_from_env() {
+        std::process::exit(code);
+    }
+
     configure_native_child_hosting_env();
     let app = gpui_kit::application()
         .with_assets(RustduckAssets)
