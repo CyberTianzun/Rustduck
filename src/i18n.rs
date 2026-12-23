@@ -2029,9 +2029,9 @@ impl I18n {
 
     pub fn oauth_gdrive_setup_guide_url(&self) -> &'static str {
         if self.is_zh() {
-            "https://rustduck.eclosion.ai/google-drive-setup.html?lang=zh"
+            "https://eclosion.ai/rustduck/google-drive-setup?lang=zh"
         } else {
-            "https://rustduck.eclosion.ai/google-drive-setup.html?lang=en"
+            "https://eclosion.ai/rustduck/google-drive-setup?lang=en"
         }
     }
 
@@ -2362,11 +2362,11 @@ mod tests {
 
         assert_eq!(
             zh.oauth_gdrive_setup_guide_url(),
-            "https://rustduck.eclosion.ai/google-drive-setup.html?lang=zh"
+            "https://eclosion.ai/rustduck/google-drive-setup?lang=zh"
         );
         assert_eq!(
             en.oauth_gdrive_setup_guide_url(),
-            "https://rustduck.eclosion.ai/google-drive-setup.html?lang=en"
+            "https://eclosion.ai/rustduck/google-drive-setup?lang=en"
         );
         assert!(zh.oauth_gdrive_setup_guide_link_label().contains("教程"));
         assert!(en.oauth_gdrive_setup_guide_link_label().contains("Guide"));
