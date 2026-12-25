@@ -633,6 +633,14 @@ impl I18n {
         }
     }
 
+    pub fn update_error_staged_missing(&self) -> &'static str {
+        if self.is_zh() {
+            "已暂存的更新包不可用，请重新下载更新"
+        } else {
+            "The staged update is no longer available. Please download the update again."
+        }
+    }
+
     pub fn update_error_other(&self, err: &str) -> String {
         if self.is_zh() {
             format!("下载或安装更新失败: {err}")
@@ -2895,7 +2903,12 @@ mod tests {
         assert_eq!(en.menu_check_for_updates(), "Check for Updates…");
 
         // Static pairs: non-empty and distinct across zh-CN / en-US
-        let static_pairs: [(&str, &str, &str); 28] = [
+        let static_pairs: [(&str, &str, &str); 29] = [
+            (
+                "update_error_staged_missing",
+                zh.update_error_staged_missing(),
+                en.update_error_staged_missing(),
+            ),
             (
                 "menu_check_for_updates",
                 zh.menu_check_for_updates(),

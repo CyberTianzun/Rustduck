@@ -1499,6 +1499,46 @@ pub fn ensure_valid_local_dir_or_fallback(path: &str) -> (String, bool) {
     (LocalFileSystem::initial_local_dir(), true)
 }
 
+/// Dispatch decision when a new manual or background update check is requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateCheckDispatchAction {
+    Ignore,
+    KeepInFlight {
+        clear_failed_install: bool,
+        upgrade_open_modal: bool,
+    },
+    StartNew,
+}
+
+/// Resolves how [`RustduckWorkspace::trigger_update_check`] handles an incoming manual or
+/// automatic check request given the current check and install state. A manual request always
+/// supersedes an in-flight background auto-check, while deduplicating against an already
+/// in-flight manual check.
+pub fn resolve_update_check_dispatch(
+    is_checking: bool,
+    in_flight_is_manual: bool,
+    install_is_busy: bool,
+    install_is_failed: bool,
+    requested_manual: bool,
+) -> UpdateCheckDispatchAction {
+    if install_is_busy {
+        return UpdateCheckDispatchAction::Ignore;
+    }
+    if is_checking {
+        if !requested_manual {
+            return UpdateCheckDispatchAction::Ignore;
+        }
+        if in_flight_is_manual {
+            return UpdateCheckDispatchAction::KeepInFlight {
+                clear_failed_install: install_is_failed,
+                upgrade_open_modal: true,
+            };
+        }
+        return UpdateCheckDispatchAction::StartNew;
+    }
+    UpdateCheckDispatchAction::StartNew
+}
+
 pub struct RustduckWorkspace {
     pub tabs: Vec<TabSession>,
     pub active_tab: usize,
@@ -1515,6 +1555,9 @@ pub struct RustduckWorkspace {
     pub update_install: UpdateInstallState,
     pub update_modal_open: bool,
     pub update_modal_focus: FocusHandle,
+    update_check_generation: u64,
+    update_check_is_manual: bool,
+    update_check_open_modal_on_available: bool,
     update_cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
     update_download_generation: u64,
     pending_prepared_update: Option<PreparedUpdate>,
@@ -1592,6 +1635,9 @@ impl RustduckWorkspace {
             update_install: UpdateInstallState::Idle,
             update_modal_open: false,
             update_modal_focus: cx.focus_handle(),
+            update_check_generation: 0,
+            update_check_is_manual: false,
+            update_check_open_modal_on_available: false,
             update_cancel_tx: None,
             update_download_generation: 0,
             pending_prepared_update: None,
@@ -1619,6 +1665,7 @@ impl RustduckWorkspace {
         if let Some(cancel_tx) = self.update_cancel_tx.take() {
             let _ = cancel_tx.send(true);
         }
+        self.update_check_generation = self.update_check_generation.wrapping_add(1);
         self.update_download_generation = self.update_download_generation.wrapping_add(1);
         let _ = discard_staged_update(&mut self.pending_prepared_update);
         self.transfer_manager.shutdown();
@@ -1800,7 +1847,7 @@ impl RustduckWorkspace {
         };
         let Some(prepared) = take_for_apply(&mut self.pending_prepared_update) else {
             self.update_install = UpdateInstallState::Failed {
-                message: i18n().update_error_other("staged update is no longer available"),
+                message: i18n().update_error_staged_missing().to_string(),
                 release_url,
                 kind: UpdateFailureKind::DownloadOrApply,
             };
@@ -1816,10 +1863,35 @@ impl RustduckWorkspace {
         open_modal_on_available: bool,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.update_state, UpdateCheckState::Checking) || self.update_install.is_busy()
-        {
-            return;
+        let action = resolve_update_check_dispatch(
+            matches!(self.update_state, UpdateCheckState::Checking),
+            self.update_check_is_manual,
+            self.update_install.is_busy(),
+            matches!(self.update_install, UpdateInstallState::Failed { .. }),
+            manual,
+        );
+        match action {
+            UpdateCheckDispatchAction::Ignore => return,
+            UpdateCheckDispatchAction::KeepInFlight {
+                clear_failed_install,
+                upgrade_open_modal,
+            } => {
+                if upgrade_open_modal {
+                    self.update_check_open_modal_on_available |= open_modal_on_available;
+                }
+                if clear_failed_install {
+                    self.update_install = UpdateInstallState::Idle;
+                    cx.notify();
+                }
+                return;
+            }
+            UpdateCheckDispatchAction::StartNew => {}
         }
+
+        self.update_check_generation = self.update_check_generation.wrapping_add(1);
+        let generation = self.update_check_generation;
+        self.update_check_is_manual = manual;
+        self.update_check_open_modal_on_available = open_modal_on_available;
         if manual {
             self.update_install = UpdateInstallState::Idle;
         }
@@ -1841,9 +1913,12 @@ impl RustduckWorkspace {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
-                    if ws.update_install.is_busy() {
+                    if ws.update_check_generation != generation || ws.update_install.is_busy() {
                         return;
                     }
+                    let open_modal = ws.update_check_open_modal_on_available;
+                    ws.update_check_is_manual = false;
+                    ws.update_check_open_modal_on_available = false;
                     match result {
                         Ok(state) => {
                             let now_unix = chrono::Utc::now().timestamp();
@@ -1851,7 +1926,7 @@ impl RustduckWorkspace {
                             let is_available =
                                 matches!(state, UpdateCheckState::UpdateAvailable { .. });
                             ws.update_state = state;
-                            if manual && open_modal_on_available && is_available {
+                            if manual && open_modal && is_available {
                                 ws.settings_open = false;
                                 ws.update_modal_open = true;
                             }
@@ -1919,7 +1994,6 @@ impl RustduckWorkspace {
         let version = update.version.clone();
         tokio_runtime().spawn(async move {
             let throttle_state = std::sync::Mutex::new((
-                0u64,
                 Option::<std::time::Instant>::None,
                 UpdateDownloadSpeedTracker::new(),
             ));
@@ -1933,18 +2007,16 @@ impl RustduckWorkspace {
                     let Ok(mut guard) = throttle_state.lock() else {
                         return;
                     };
-                    let (last_bytes, last_emit, tracker) = &mut *guard;
+                    let (last_emit, tracker) = &mut *guard;
                     let is_done = p.total > 0 && p.downloaded >= p.total;
-                    let bytes_delta = p.downloaded.saturating_sub(*last_bytes);
                     let elapsed_ok = last_emit
                         .map(|prev| {
                             now.saturating_duration_since(prev)
                                 >= std::time::Duration::from_millis(200)
                         })
                         .unwrap_or(true);
-                    if is_done || elapsed_ok || bytes_delta >= 256 * 1024 {
+                    if is_done || elapsed_ok {
                         let speed = tracker.record(p.downloaded, now);
-                        *last_bytes = p.downloaded;
                         *last_emit = Some(now);
                         let _ = progress_tx.unbounded_send((p, speed));
                     }
@@ -5248,7 +5320,7 @@ mod tests {
         let new_src = prod_src
             .split("impl RustduckWorkspace {")
             .nth(1)
-            .and_then(|s| s.split("pub fn open_update_modal").next())
+            .and_then(|s| s.split("pub fn release_all_resources").next())
             .expect("RustduckWorkspace::new body");
         assert!(
             new_src.contains("refresh_macos_app_menus(cx)"),
@@ -5575,6 +5647,98 @@ mod tests {
         assert!(
             !apply_and_finish_src.contains("open_url_in_browser"),
             "apply_prepared_update_and_quit / finish_update_install must never auto-open the external browser on failure or cancel"
+        );
+    }
+
+    #[test]
+    fn test_resolve_update_check_dispatch_supersedes_auto_and_guards_busy_install() {
+        // Busy install blocks every check (auto or manual, checking or idle).
+        for is_checking in [false, true] {
+            for in_flight_is_manual in [false, true] {
+                for requested_manual in [false, true] {
+                    assert_eq!(
+                        resolve_update_check_dispatch(
+                            is_checking,
+                            in_flight_is_manual,
+                            true,
+                            false,
+                            requested_manual,
+                        ),
+                        UpdateCheckDispatchAction::Ignore
+                    );
+                }
+            }
+        }
+
+        // Not checking & not busy: both auto and manual start a new check.
+        assert_eq!(
+            resolve_update_check_dispatch(false, false, false, false, false),
+            UpdateCheckDispatchAction::StartNew
+        );
+        assert_eq!(
+            resolve_update_check_dispatch(false, false, false, true, true),
+            UpdateCheckDispatchAction::StartNew
+        );
+
+        // Auto check requested while any check is in flight is ignored.
+        assert_eq!(
+            resolve_update_check_dispatch(true, false, false, false, false),
+            UpdateCheckDispatchAction::Ignore
+        );
+        assert_eq!(
+            resolve_update_check_dispatch(true, true, false, false, false),
+            UpdateCheckDispatchAction::Ignore
+        );
+
+        // Manual check supersedes an in-flight background auto-check!
+        assert_eq!(
+            resolve_update_check_dispatch(true, false, false, false, true),
+            UpdateCheckDispatchAction::StartNew
+        );
+        assert_eq!(
+            resolve_update_check_dispatch(true, false, false, true, true),
+            UpdateCheckDispatchAction::StartNew
+        );
+
+        // Manual check over an already in-flight manual check deduplicates while upgrading modal
+        // open and clearing a Failed install state when needed.
+        assert_eq!(
+            resolve_update_check_dispatch(true, true, false, false, true),
+            UpdateCheckDispatchAction::KeepInFlight {
+                clear_failed_install: false,
+                upgrade_open_modal: true,
+            }
+        );
+        assert_eq!(
+            resolve_update_check_dispatch(true, true, false, true, true),
+            UpdateCheckDispatchAction::KeepInFlight {
+                clear_failed_install: true,
+                upgrade_open_modal: true,
+            }
+        );
+
+        // Source checks: no 256 KiB throttle bypass and no hardcoded staged-missing English string.
+        let prod_src = include_str!("workspace.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source before #[cfg(test)]");
+        let install_src = prod_src
+            .split("pub fn start_update_install(")
+            .nth(1)
+            .and_then(|s| s.split("fn apply_prepared_update_and_quit(").next())
+            .expect("start_update_install body");
+        assert!(
+            !install_src.contains("256 * 1024"),
+            "start_update_install must throttle strictly by time interval and completion without a 256 KiB bypass"
+        );
+        let confirm_src = prod_src
+            .split("pub fn confirm_restart_to_apply_update(")
+            .nth(1)
+            .and_then(|s| s.split("pub fn trigger_update_check(").next())
+            .expect("confirm_restart_to_apply_update body");
+        assert!(
+            confirm_src.contains("update_error_staged_missing()"),
+            "confirm_restart_to_apply_update must use localized update_error_staged_missing()"
         );
     }
 }

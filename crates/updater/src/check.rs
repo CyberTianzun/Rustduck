@@ -177,11 +177,33 @@ pub(crate) fn build_http_client_inner(
         }
         ProxyConfig::Custom(url) => {
             let reqwest_proxy = reqwest::Proxy::all(url)
-                .with_context(|| format!("invalid updater proxy URL '{url}'"))?;
+                .map_err(|e| e.without_url())
+                .with_context(|| {
+                    format!("invalid updater proxy URL '{}'", redact_proxy_url(url))
+                })?;
             builder = builder.proxy(reqwest_proxy);
         }
     }
     builder.build().context("failed to build updater HTTP client")
+}
+
+/// Redacts any `userinfo@` credential segment in the authority of a proxy URL before placing it
+/// into logs or user-facing error messages.
+fn redact_proxy_url(raw: &str) -> String {
+    let scheme_end = raw
+        .find("://")
+        .filter(|&idx| !raw[..idx].contains(['/', '?', '#']))
+        .map(|idx| idx + 3)
+        .unwrap_or(0);
+    let prefix = &raw[..scheme_end];
+    let rest = &raw[scheme_end..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let suffix = &rest[authority_end..];
+    match authority.rfind('@') {
+        Some(at_idx) => format!("{prefix}***@{}{suffix}", &authority[at_idx + 1..]),
+        None => raw.to_owned(),
+    }
 }
 
 fn redirect_policy(allow_http_for_test: bool) -> reqwest::redirect::Policy {
@@ -850,5 +872,63 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn redact_proxy_url_masks_userinfo_and_errors_never_leak_credentials() {
+        assert_eq!(
+            redact_proxy_url("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            redact_proxy_url("http://alice:supersecret@127.0.0.1:7890"),
+            "http://***@127.0.0.1:7890"
+        );
+        assert_eq!(
+            redact_proxy_url("socks5h://alice:supersecret@[::1]:1080"),
+            "socks5h://***@[::1]:1080"
+        );
+        assert_eq!(
+            redact_proxy_url("http://alice:p@ss:w@rd@proxy.example.com:8080/path?x=1"),
+            "http://***@proxy.example.com:8080/path?x=1"
+        );
+        assert_eq!(
+            redact_proxy_url("://alice:supersecret@bad proxy"),
+            "://***@bad proxy"
+        );
+        assert_eq!(
+            redact_proxy_url("alice:supersecret@127.0.0.1:7890/path"),
+            "***@127.0.0.1:7890/path"
+        );
+        assert_eq!(
+            redact_proxy_url("http://用户:密@码@127.0.0.1:7890"),
+            "http://***@127.0.0.1:7890"
+        );
+        assert_eq!(
+            redact_proxy_url("http://127.0.0.1:7890/path?email=alice@example.com"),
+            "http://127.0.0.1:7890/path?email=alice@example.com"
+        );
+
+        for invalid_url in [
+            "http://alice:supersecret@127.0.0.1:99999",
+            "://alice:supersecret@bad proxy",
+        ] {
+            let proxy = ProxyConfig::Custom(invalid_url.to_owned());
+
+            let err = build_http_client_with_proxy("0.4.1", false, &proxy).unwrap_err();
+            let rendered = format!("{err:#}");
+            assert!(
+                !rendered.contains("alice") && !rendered.contains("supersecret"),
+                "build_http_client_with_proxy leaked credentials for '{invalid_url}': {rendered}"
+            );
+
+            let dl_err =
+                build_download_http_client_with_proxy("0.4.1", false, &proxy).unwrap_err();
+            let dl_rendered = format!("{dl_err:#}");
+            assert!(
+                !dl_rendered.contains("alice") && !dl_rendered.contains("supersecret"),
+                "build_download_http_client_with_proxy leaked credentials for '{invalid_url}': {dl_rendered}"
+            );
+        }
     }
 }

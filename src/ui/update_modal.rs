@@ -1022,45 +1022,39 @@ fn strip_inline_markdown(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while !rest.is_empty() {
-        if let Some(after_tick) = rest.strip_prefix('`') {
-            if let Some(end) = after_tick.find('`') {
-                if end > 0 {
-                    out.push_str(&after_tick[..end]);
-                    rest = &after_tick[end + 1..];
-                    continue;
-                }
-            }
+        if let Some(after_tick) = rest.strip_prefix('`')
+            && let Some(end) = after_tick.find('`')
+            && end > 0
+        {
+            out.push_str(&after_tick[..end]);
+            rest = &after_tick[end + 1..];
+            continue;
         }
-        if let Some(after_bold) = rest.strip_prefix("**") {
-            if let Some(end) = after_bold.find("**") {
-                if end > 0 {
-                    out.push_str(&strip_inline_markdown(&after_bold[..end]));
-                    rest = &after_bold[end + 2..];
-                    continue;
-                }
-            }
+        if let Some(after_bold) = rest.strip_prefix("**")
+            && let Some(end) = after_bold.find("**")
+            && end > 0
+        {
+            out.push_str(&strip_inline_markdown(&after_bold[..end]));
+            rest = &after_bold[end + 2..];
+            continue;
         }
-        if let Some(after_strike) = rest.strip_prefix("~~") {
-            if let Some(end) = after_strike.find("~~") {
-                if end > 0 {
-                    out.push_str(&strip_inline_markdown(&after_strike[..end]));
-                    rest = &after_strike[end + 2..];
-                    continue;
-                }
-            }
+        if let Some(after_strike) = rest.strip_prefix("~~")
+            && let Some(end) = after_strike.find("~~")
+            && end > 0
+        {
+            out.push_str(&strip_inline_markdown(&after_strike[..end]));
+            rest = &after_strike[end + 2..];
+            continue;
         }
-        if let Some(after_open) = rest.strip_prefix('[') {
-            if let Some(close_bracket) = after_open.find(']') {
-                let after_bracket = &after_open[close_bracket + 1..];
-                if let Some(after_paren) = after_bracket.strip_prefix('(') {
-                    if let Some(close_paren) = after_paren.find(')') {
-                        let label = &after_open[..close_bracket];
-                        out.push_str(&strip_inline_markdown(label));
-                        rest = &after_paren[close_paren + 1..];
-                        continue;
-                    }
-                }
-            }
+        if let Some(after_open) = rest.strip_prefix('[')
+            && let Some(close_bracket) = after_open.find(']')
+            && let Some(after_paren) = after_open[close_bracket + 1..].strip_prefix('(')
+            && let Some(close_paren) = after_paren.find(')')
+        {
+            let label = &after_open[..close_bracket];
+            out.push_str(&strip_inline_markdown(label));
+            rest = &after_paren[close_paren + 1..];
+            continue;
         }
         let ch = rest.chars().next().unwrap();
         out.push(ch);
@@ -1109,34 +1103,55 @@ pub fn format_transfer_speed(bytes_per_sec: u64) -> String {
     }
 }
 
-/// Tracks instantaneous download throughput across progress samples for the update modal.
+const MIN_SPEED_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Tracks smoothed download throughput across progress samples for the update modal.
 #[derive(Debug, Clone, Default)]
 pub struct UpdateDownloadSpeedTracker {
     last_sample: Option<(u64, Instant)>,
+    last_speed_bps: u64,
 }
 
 impl UpdateDownloadSpeedTracker {
     pub fn new() -> Self {
-        Self { last_sample: None }
+        Self {
+            last_sample: None,
+            last_speed_bps: 0,
+        }
     }
 
-    /// Records cumulative `downloaded` bytes at `now` and returns the transfer speed in bytes/sec.
-    /// Returns `0` on the initial sample or when elapsed time is zero (never divides by zero).
+    /// Records cumulative `downloaded` bytes at `now` and returns a smoothed transfer speed in
+    /// bytes/sec. Returns `0` on the initial sample or after a byte regression, and preserves
+    /// the last computed speed on zero or sub-threshold intervals so rapid or final chunks do not
+    /// flash the readout back to `0`.
     pub fn record(&mut self, downloaded: u64, now: Instant) -> u64 {
         let Some((prev_bytes, prev_time)) = self.last_sample else {
             self.last_sample = Some((downloaded, now));
+            self.last_speed_bps = 0;
             return 0;
         };
 
-        let elapsed = now.saturating_duration_since(prev_time);
-        if elapsed.is_zero() {
+        if downloaded < prev_bytes {
+            self.last_sample = Some((downloaded, now));
+            self.last_speed_bps = 0;
             return 0;
         }
 
-        let delta_bytes = downloaded.saturating_sub(prev_bytes);
-        let speed = (delta_bytes as f64 / elapsed.as_secs_f64()).round() as u64;
+        let elapsed = now.saturating_duration_since(prev_time);
+        if elapsed < MIN_SPEED_SAMPLE_INTERVAL {
+            return self.last_speed_bps;
+        }
+
+        let delta_bytes = downloaded - prev_bytes;
+        let instant = (delta_bytes as f64 / elapsed.as_secs_f64()).round() as u64;
+        let smoothed = if self.last_speed_bps == 0 {
+            instant
+        } else {
+            ((u128::from(self.last_speed_bps) * 3 + u128::from(instant)) / 4) as u64
+        };
         self.last_sample = Some((downloaded, now));
-        speed
+        self.last_speed_bps = smoothed;
+        smoothed
     }
 }
 
@@ -1222,23 +1237,37 @@ mod tests {
 
         let mut tracker = UpdateDownloadSpeedTracker::new();
         let t0 = Instant::now();
+        // First sample establishes baseline and returns 0
         assert_eq!(tracker.record(0, t0), 0);
-        // Zero elapsed time must not divide by zero
+        // Zero or sub-threshold elapsed before any established speed stays 0 without dividing by zero
         assert_eq!(tracker.record(1024, t0), 0);
-        // 1 MiB in 1 second
+        assert_eq!(tracker.record(2048, t0 + Duration::from_millis(20)), 0);
+        // First valid interval (1 MiB in 1 second) adopts instant speed directly
         assert_eq!(
             tracker.record(1_048_576, t0 + Duration::from_secs(1)),
             1_048_576
         );
-        // Another 2 MiB in 1 second -> 2 MiB/s
+        // Zero-elapsed and sub-threshold ticks (e.g. final is_done chunk) preserve previous non-zero speed
+        assert_eq!(
+            tracker.record(1_048_576, t0 + Duration::from_secs(1)),
+            1_048_576
+        );
+        assert_eq!(
+            tracker.record(1_100_000, t0 + Duration::from_millis(1_020)),
+            1_048_576
+        );
+        // Another 2 MiB in 1 second -> smoothed: (1_048_576 * 3 + 2_097_152) / 4 = 1_310_720
         assert_eq!(
             tracker.record(3_145_728, t0 + Duration::from_secs(2)),
-            2_097_152
+            1_310_720
         );
-        // Zero elapsed time after a non-zero sample returns 0 without dividing by zero
-        assert_eq!(tracker.record(3_145_728, t0 + Duration::from_secs(2)), 0);
-        // Byte count reset (e.g. retry) saturates safely to 0
-        assert_eq!(tracker.record(0, t0 + Duration::from_secs(3)), 0);
+        // Byte count regression (e.g. retry) resets speed cleanly to 0 even on a short interval
+        assert_eq!(tracker.record(0, t0 + Duration::from_millis(2_010)), 0);
+        // First interval after reset adopts instant speed cleanly without stale bias
+        assert_eq!(
+            tracker.record(524_288, t0 + Duration::from_millis(3_010)),
+            524_288
+        );
     }
 
     #[test]

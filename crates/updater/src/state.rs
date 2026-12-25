@@ -139,7 +139,9 @@ impl UpdateState {
     /// and returns the updated state.
     pub fn set_skipped_version(path: &Path, version: Option<String>) -> anyhow::Result<Self> {
         let mut state = Self::load(path);
-        state.skipped_version = version;
+        state.skipped_version = version
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
         state.save(path)?;
         Ok(state)
     }
@@ -318,6 +320,16 @@ mod tests {
         let reloaded = UpdateState::load(&state_path);
         assert_eq!(reloaded.skipped_version.as_deref(), Some("0.5.0"));
         assert_eq!(reloaded.last_checked_at, Some(1_700_000_555));
+
+        let trimmed =
+            UpdateState::set_skipped_version(&state_path, Some("  0.5.1  ".into())).unwrap();
+        assert_eq!(trimmed.skipped_version.as_deref(), Some("0.5.1"));
+
+        let blank_cleared =
+            UpdateState::set_skipped_version(&state_path, Some("   ".into())).unwrap();
+        assert_eq!(blank_cleared.skipped_version, None);
+        assert_eq!(blank_cleared.last_checked_at, Some(1_700_000_555));
+        assert_eq!(UpdateState::load(&state_path).skipped_version, None);
 
         let cleared = UpdateState::set_skipped_version(&state_path, None).unwrap();
         assert_eq!(cleared.skipped_version, None);
