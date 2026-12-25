@@ -41,6 +41,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-read idle timeout enforced on streaming release archive downloads.
 pub const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Proxy configuration for updater HTTP requests.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProxyConfig {
+    #[default]
+    System,
+    Direct,
+    Custom(String),
+}
+
 /// Configuration for fetching and verifying update manifests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckConfig {
@@ -52,6 +61,7 @@ pub struct CheckConfig {
     pub state_path: PathBuf,
     pub target_key: Option<String>,
     pub allow_http_for_test: bool,
+    pub proxy: ProxyConfig,
 }
 
 impl CheckConfig {
@@ -66,6 +76,7 @@ impl CheckConfig {
             state_path: UpdateState::default_path(app)?,
             target_key: app.target_key(),
             allow_http_for_test: false,
+            proxy: ProxyConfig::System,
         })
     }
 }
@@ -90,12 +101,22 @@ pub fn build_http_client(
     current_version: &str,
     allow_http_for_test: bool,
 ) -> anyhow::Result<reqwest::Client> {
+    build_http_client_with_proxy(current_version, allow_http_for_test, &ProxyConfig::System)
+}
+
+/// Builds the shared HTTP client with an explicit [`ProxyConfig`], enforcing HTTPS-only redirects
+/// (max 5 hops) and a 15-second total request timeout unless `allow_http_for_test` is enabled.
+pub fn build_http_client_with_proxy(
+    current_version: &str,
+    allow_http_for_test: bool,
+    proxy: &ProxyConfig,
+) -> anyhow::Result<reqwest::Client> {
     build_http_client_inner(
         current_version,
         allow_http_for_test,
         Some(REQUEST_TIMEOUT),
         None,
-        allow_http_for_test,
+        proxy,
     )
 }
 
@@ -106,12 +127,25 @@ pub fn build_download_http_client(
     current_version: &str,
     allow_http_for_test: bool,
 ) -> anyhow::Result<reqwest::Client> {
+    build_download_http_client_with_proxy(
+        current_version,
+        allow_http_for_test,
+        &ProxyConfig::System,
+    )
+}
+
+/// Builds the streaming release archive download HTTP client with an explicit [`ProxyConfig`].
+pub fn build_download_http_client_with_proxy(
+    current_version: &str,
+    allow_http_for_test: bool,
+    proxy: &ProxyConfig,
+) -> anyhow::Result<reqwest::Client> {
     build_http_client_inner(
         current_version,
         allow_http_for_test,
         None,
         Some(DOWNLOAD_READ_TIMEOUT),
-        allow_http_for_test,
+        proxy,
     )
 }
 
@@ -120,7 +154,7 @@ pub(crate) fn build_http_client_inner(
     allow_http_for_test: bool,
     request_timeout: Option<Duration>,
     read_timeout: Option<Duration>,
-    disable_proxy: bool,
+    proxy: &ProxyConfig,
 ) -> anyhow::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("rustduck/{current_version}"))
@@ -132,8 +166,20 @@ pub(crate) fn build_http_client_inner(
     if let Some(read_timeout) = read_timeout {
         builder = builder.read_timeout(read_timeout);
     }
-    if disable_proxy {
-        builder = builder.no_proxy();
+    match proxy {
+        ProxyConfig::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyConfig::System => {
+            if allow_http_for_test {
+                builder = builder.no_proxy();
+            }
+        }
+        ProxyConfig::Custom(url) => {
+            let reqwest_proxy = reqwest::Proxy::all(url)
+                .with_context(|| format!("invalid updater proxy URL '{url}'"))?;
+            builder = builder.proxy(reqwest_proxy);
+        }
     }
     builder.build().context("failed to build updater HTTP client")
 }
@@ -165,7 +211,11 @@ pub async fn check_now(config: &CheckConfig, manual: bool) -> anyhow::Result<Che
         "signature_url",
     )?;
 
-    let client = build_http_client(&config.current_version, config.allow_http_for_test)?;
+    let client = build_http_client_with_proxy(
+        &config.current_version,
+        config.allow_http_for_test,
+        &config.proxy,
+    )?;
 
     let manifest_resp = client
         .get(&config.manifest_url)
@@ -441,6 +491,7 @@ mod tests {
             state_path: state_path.clone(),
             target_key: Some("rustduck-x86_64-pc-windows-msvc".to_owned()),
             allow_http_for_test: true,
+            proxy: ProxyConfig::System,
         };
 
         // 1. Valid signed manifest -> UpdateAvailable { skipped: false }
@@ -571,6 +622,7 @@ mod tests {
         assert_eq!(default_cfg.manifest_url, DEFAULT_MANIFEST_URL);
         assert_eq!(default_cfg.signature_url, DEFAULT_SIGNATURE_URL);
         assert!(!default_cfg.allow_http_for_test);
+        assert_eq!(default_cfg.proxy, ProxyConfig::System);
 
         server.abort();
     }
@@ -625,8 +677,14 @@ mod tests {
 
         // allow_http_for_test = false must reject redirect to http://...
         // Disable system proxy in tests so HTTP_PROXY/ALL_PROXY env vars never hijack loopback.
-        let strict_client =
-            build_http_client_inner("1.0.3", false, Some(REQUEST_TIMEOUT), None, true).unwrap();
+        let strict_client = build_http_client_inner(
+            "1.0.3",
+            false,
+            Some(REQUEST_TIMEOUT),
+            None,
+            &ProxyConfig::Direct,
+        )
+        .unwrap();
         let err = strict_client
             .get(format!("{base}/to-http"))
             .send()
@@ -732,6 +790,7 @@ mod tests {
             state_path: dir.path().join("updater-rustduck.json"),
             target_key: None,
             allow_http_for_test: true,
+            proxy: ProxyConfig::System,
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -760,5 +819,36 @@ mod tests {
         let prod_handle = start_daily_checks(cfg, |_, _| {});
         prod_handle.abort();
         server.abort();
+    }
+
+    #[test]
+    fn proxy_config_builds_system_direct_http_socks5_and_rejects_invalid_url() {
+        assert_eq!(ProxyConfig::default(), ProxyConfig::System);
+        assert!(build_http_client_with_proxy("0.4.1", false, &ProxyConfig::System).is_ok());
+        assert!(build_http_client_with_proxy("0.4.1", false, &ProxyConfig::Direct).is_ok());
+        assert!(
+            build_http_client_with_proxy(
+                "0.4.1",
+                false,
+                &ProxyConfig::Custom("http://127.0.0.1:7890".into()),
+            )
+            .is_ok()
+        );
+        assert!(
+            build_download_http_client_with_proxy(
+                "0.4.1",
+                false,
+                &ProxyConfig::Custom("socks5h://127.0.0.1:1080".into()),
+            )
+            .is_ok()
+        );
+        assert!(
+            build_http_client_with_proxy(
+                "0.4.1",
+                false,
+                &ProxyConfig::Custom("://bad proxy url".into()),
+            )
+            .is_err()
+        );
     }
 }

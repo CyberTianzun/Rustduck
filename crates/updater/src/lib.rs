@@ -15,8 +15,9 @@ pub use apply::{
 };
 pub use check::{
     CHECK_INTERVAL, CheckConfig, CheckOutcome, DEFAULT_MANIFEST_URL, DEFAULT_SIGNATURE_URL,
-    DOWNLOAD_READ_TIMEOUT, MAX_MANIFEST_BYTES, STARTUP_DELAY, build_download_http_client,
-    build_http_client, check_now, start_daily_checks,
+    DOWNLOAD_READ_TIMEOUT, MAX_MANIFEST_BYTES, ProxyConfig, STARTUP_DELAY,
+    build_download_http_client, build_download_http_client_with_proxy, build_http_client,
+    build_http_client_with_proxy, check_now, start_daily_checks,
 };
 pub use download::{
     DownloadError, DownloadProgress, MAX_BINARY_BYTES, StagedUpdate, download_and_stage,

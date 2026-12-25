@@ -61,6 +61,10 @@ pub enum DownloadError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("macOS is running the app from a translocated location ({}); move it to the Applications folder and reopen it", path.display())]
+    AppTranslocated { path: PathBuf },
+    #[error("the app is not running from a macOS .app bundle ({})", path.display())]
+    NotInAppBundle { path: PathBuf },
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -1310,7 +1314,7 @@ mod tests {
             false,
             None,
             Some(DOWNLOAD_READ_TIMEOUT),
-            true,
+            &crate::ProxyConfig::Direct,
         )
         .unwrap();
         let artifact = TargetArtifact {
@@ -1426,7 +1430,7 @@ mod tests {
             true,
             None,
             Some(std::time::Duration::from_millis(250)),
-            true,
+            &crate::ProxyConfig::Direct,
         )
         .unwrap();
 
@@ -1795,7 +1799,7 @@ mod tests {
         std::fs::write(&loose, b"exe").unwrap();
         assert!(matches!(
             preflight_writable(&loose).unwrap_err(),
-            DownloadError::NotWritable { .. }
+            DownloadError::NotInAppBundle { .. }
         ));
 
         let exe = dir.path().join("Rustduck.app/Contents/MacOS/rustduck");
@@ -1811,5 +1815,22 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("write-probe"))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn macos_preflight_error_variants_format_clear_messages() {
+        let translocated = DownloadError::AppTranslocated {
+            path: PathBuf::from("/private/var/folders/x/AppTranslocation/ABC/d/Rustduck.app"),
+        };
+        let translocated_msg = translocated.to_string();
+        assert!(translocated_msg.contains("AppTranslocation"));
+        assert!(translocated_msg.contains("Applications"));
+
+        let not_in_bundle = DownloadError::NotInAppBundle {
+            path: PathBuf::from("/usr/local/bin/rustduck"),
+        };
+        let not_in_bundle_msg = not_in_bundle.to_string();
+        assert!(not_in_bundle_msg.contains(".app"));
+        assert!(not_in_bundle_msg.contains("rustduck"));
     }
 }

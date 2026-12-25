@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use rustduck_updater::{
     AppKind, AvailableUpdate, CheckConfig, CheckOutcome, DownloadError, DownloadProgress,
-    StagedUpdate, TargetArtifact,
+    ProxyConfig, StagedUpdate, TargetArtifact,
 };
 
 use crate::i18n::i18n;
+use crate::storage::proxy::ResolvedProxy;
 
 pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/CyberTianzun/Rustduck/releases";
 pub const DAILY_UPDATE_CHECK_INTERVAL_SECS: i64 = 86_400;
@@ -71,13 +72,23 @@ pub fn state_from_outcome(outcome: CheckOutcome) -> UpdateCheckState {
     }
 }
 
+/// Maps Rustduck's resolved global proxy setting into the updater crate's [`ProxyConfig`].
+pub fn map_resolved_proxy_to_updater(proxy: &ResolvedProxy) -> ProxyConfig {
+    match proxy {
+        ResolvedProxy::System => ProxyConfig::System,
+        ResolvedProxy::Direct => ProxyConfig::Direct,
+        ResolvedProxy::Custom(url) => ProxyConfig::Custom(url.clone()),
+    }
+}
+
 /// Fetches `update-manifest.json` + `.sig` from the latest GitHub Release, verifies the Ed25519
 /// signature against the compiled-in public key, and selects this platform's artifact.
 pub async fn check_signed_manifest(
     current_version: &str,
     manual: bool,
 ) -> anyhow::Result<UpdateCheckState> {
-    let cfg = CheckConfig::for_app(UPDATER_APP, current_version)?;
+    let mut cfg = CheckConfig::for_app(UPDATER_APP, current_version)?;
+    cfg.proxy = map_resolved_proxy_to_updater(&crate::storage::proxy::resolve_global_proxy());
     let outcome = rustduck_updater::check_now(&cfg, manual).await?;
     Ok(state_from_outcome(outcome))
 }
@@ -105,8 +116,10 @@ pub async fn download_and_prepare_update(
     .map_err(|e| t.update_error_other(&format!("preflight task failed: {e}")))?;
     let (target_exe, cache_root) = preflight?;
 
-    let client = rustduck_updater::build_download_http_client(current_version, false)
-        .map_err(|e| t.update_error_other(&format!("{e:#}")))?;
+    let proxy = map_resolved_proxy_to_updater(&crate::storage::proxy::resolve_global_proxy());
+    let client =
+        rustduck_updater::build_download_http_client_with_proxy(current_version, false, &proxy)
+            .map_err(|e| t.update_error_other(&format!("{e:#}")))?;
 
     // Nothing in the UI cancels a running download; keep the sender alive for the whole
     // download so the receiver never observes a closed channel.
@@ -159,6 +172,8 @@ pub fn format_download_error(err: &DownloadError) -> String {
         DownloadError::NotWritable { path, source } => {
             t.update_error_not_writable(&path.display().to_string(), &source.to_string())
         }
+        DownloadError::AppTranslocated { .. } => t.update_error_app_translocated().to_string(),
+        DownloadError::NotInAppBundle { .. } => t.update_error_not_in_app_bundle().to_string(),
         DownloadError::Cancelled => t.update_error_cancelled().to_string(),
         DownloadError::SizeMismatch { expected, actual } => {
             t.update_error_size_mismatch(*expected, *actual)
@@ -241,5 +256,37 @@ mod tests {
                 .contains("/CyberTianzun/Rustduck/releases/latest/")
         );
         assert!(!cfg.public_key_b64.is_empty());
+    }
+
+    #[test]
+    fn test_map_resolved_proxy_and_macos_preflight_error_formatting() {
+        use crate::storage::proxy::ResolvedProxy;
+        use rustduck_updater::ProxyConfig;
+
+        assert_eq!(
+            map_resolved_proxy_to_updater(&ResolvedProxy::System),
+            ProxyConfig::System
+        );
+        assert_eq!(
+            map_resolved_proxy_to_updater(&ResolvedProxy::Direct),
+            ProxyConfig::Direct
+        );
+        assert_eq!(
+            map_resolved_proxy_to_updater(&ResolvedProxy::Custom(
+                "socks5h://127.0.0.1:1080".into()
+            )),
+            ProxyConfig::Custom("socks5h://127.0.0.1:1080".into())
+        );
+
+        let translocated_msg = format_download_error(&DownloadError::AppTranslocated {
+            path: PathBuf::from("/private/var/folders/x/AppTranslocation/ABC/d/Rustduck.app"),
+        });
+        assert!(!translocated_msg.trim().is_empty());
+
+        let not_in_bundle_msg = format_download_error(&DownloadError::NotInAppBundle {
+            path: PathBuf::from("/usr/local/bin/rustduck"),
+        });
+        assert!(!not_in_bundle_msg.trim().is_empty());
+        assert_ne!(translocated_msg, not_in_bundle_msg);
     }
 }

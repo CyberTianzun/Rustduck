@@ -134,6 +134,15 @@ impl UpdateState {
         }
         should_clear
     }
+
+    /// Loads the persisted state from `path`, updates `skipped_version`, writes it atomically,
+    /// and returns the updated state.
+    pub fn set_skipped_version(path: &Path, version: Option<String>) -> anyhow::Result<Self> {
+        let mut state = Self::load(path);
+        state.skipped_version = version;
+        state.save(path)?;
+        Ok(state)
+    }
 }
 
 fn replace_file(tmp_path: &Path, dest: &Path) -> anyhow::Result<()> {
@@ -289,5 +298,33 @@ mod tests {
             };
         }
         assert!(preexisting.exists());
+    }
+
+    #[test]
+    fn set_skipped_version_persists_and_clears_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("updater-rustduck.json");
+
+        let initial = UpdateState {
+            skipped_version: None,
+            last_checked_at: Some(1_700_000_555),
+        };
+        initial.save(&state_path).unwrap();
+
+        let updated = UpdateState::set_skipped_version(&state_path, Some("0.5.0".into())).unwrap();
+        assert_eq!(updated.skipped_version.as_deref(), Some("0.5.0"));
+        assert_eq!(updated.last_checked_at, Some(1_700_000_555));
+
+        let reloaded = UpdateState::load(&state_path);
+        assert_eq!(reloaded.skipped_version.as_deref(), Some("0.5.0"));
+        assert_eq!(reloaded.last_checked_at, Some(1_700_000_555));
+
+        let cleared = UpdateState::set_skipped_version(&state_path, None).unwrap();
+        assert_eq!(cleared.skipped_version, None);
+        assert_eq!(cleared.last_checked_at, Some(1_700_000_555));
+
+        let reloaded_cleared = UpdateState::load(&state_path);
+        assert_eq!(reloaded_cleared.skipped_version, None);
+        assert_eq!(reloaded_cleared.last_checked_at, Some(1_700_000_555));
     }
 }

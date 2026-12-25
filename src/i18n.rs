@@ -575,6 +575,22 @@ impl I18n {
         }
     }
 
+    pub fn update_error_app_translocated(&self) -> &'static str {
+        if self.is_zh() {
+            "macOS 正在从临时隔离位置运行应用；请将 Rustduck 移至“应用程序”文件夹并重新打开后再更新"
+        } else {
+            "macOS is running the app from a temporary translocated location; move Rustduck to the Applications folder and reopen it before updating"
+        }
+    }
+
+    pub fn update_error_not_in_app_bundle(&self) -> &'static str {
+        if self.is_zh() {
+            "当前未从 macOS .app 应用包运行，无法原地自动更新，请手动下载最新版本"
+        } else {
+            "The app is not running from a macOS .app bundle and cannot self-update in place; please download the latest release manually"
+        }
+    }
+
     pub fn update_error_cancelled(&self) -> &'static str {
         if self.is_zh() {
             "已取消下载"
@@ -2292,6 +2308,10 @@ mod tests {
             zh.update_error_not_writable("/Applications", "denied")
                 .contains("/Applications")
         );
+        assert!(zh.update_error_app_translocated().contains("应用程序"));
+        assert!(en.update_error_app_translocated().contains("Applications"));
+        assert!(zh.update_error_not_in_app_bundle().contains(".app"));
+        assert!(en.update_error_not_in_app_bundle().contains(".app"));
         assert!(
             en.update_error_size_mismatch(1, 2)
                 .contains("expected 1 bytes")

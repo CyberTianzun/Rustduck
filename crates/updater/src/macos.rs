@@ -90,21 +90,11 @@ pub fn preflight_bundle_writable(target_exe: &Path) -> Result<PathBuf, DownloadE
             path: target_exe.to_path_buf(),
             source,
         })?;
-    let bundle = bundle_root_for_exe(&canonical).ok_or_else(|| DownloadError::NotWritable {
+    let bundle = bundle_root_for_exe(&canonical).ok_or_else(|| DownloadError::NotInAppBundle {
         path: canonical.clone(),
-        source: std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "the app is not running from a .app bundle",
-        ),
     })?;
     if is_translocated(&bundle) {
-        return Err(DownloadError::NotWritable {
-            path: bundle,
-            source: std::io::Error::new(
-                std::io::ErrorKind::ReadOnlyFilesystem,
-                "macOS is running the app from a temporary translocated location; move it to the Applications folder and reopen it",
-            ),
-        });
+        return Err(DownloadError::AppTranslocated { path: bundle });
     }
     let parent = bundle
         .parent()
@@ -597,5 +587,27 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         wait_for_pid_exit(pid).unwrap();
+    }
+
+    #[test]
+    fn preflight_bundle_writable_reports_not_in_app_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let loose = dir.path().join("rustduck");
+        std::fs::write(&loose, b"exe").unwrap();
+        let err = preflight_bundle_writable(&loose).unwrap_err();
+        assert!(matches!(err, DownloadError::NotInAppBundle { .. }), "{err:?}");
+
+        let translocated_exe = dir
+            .path()
+            .join("AppTranslocation/ABC/d/Demo.app/Contents/MacOS/app");
+        std::fs::create_dir_all(translocated_exe.parent().unwrap()).unwrap();
+        std::fs::write(&translocated_exe, b"exe").unwrap();
+        let bundle = bundle_root_for_exe(&translocated_exe).unwrap();
+        assert!(is_translocated(&bundle));
+        let err = preflight_bundle_writable(&translocated_exe).unwrap_err();
+        assert!(
+            matches!(err, DownloadError::AppTranslocated { .. }),
+            "{err:?}"
+        );
     }
 }
