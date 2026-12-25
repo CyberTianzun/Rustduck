@@ -14,6 +14,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, Sizable as _};
 use gpui_kit::{
     div, img, prelude::*, px, AnyElement, Context, FontWeight, IntoElement, MouseButton,
@@ -869,10 +870,7 @@ fn render_about_settings(
         );
 
     let is_checking = matches!(ws.update_state, UpdateCheckState::Checking);
-    let available_release = match &ws.update_state {
-        UpdateCheckState::UpdateAvailable(info) => Some(info.clone()),
-        _ => None,
-    };
+    let auto_check_enabled = ws.preferences_store.preferences().auto_check_updates;
     let install_busy = ws.update_install.is_busy();
     let check_status = match &ws.update_state {
         UpdateCheckState::Idle => (
@@ -893,16 +891,27 @@ fn render_about_settings(
             t.about_update_up_to_date(APP_VERSION),
             text_secondary(),
         ),
-        UpdateCheckState::UpdateAvailable(info) => (
-            IconName::Download,
-            accent_blue(),
-            if info.can_self_apply {
-                t.about_update_available_self_apply(&info.version)
+        UpdateCheckState::UpdateAvailable { update, skipped } => {
+            if *skipped {
+                (
+                    IconName::Info,
+                    text_muted(),
+                    t.about_update_skipped_desc(&update.version),
+                    text_muted(),
+                )
             } else {
-                t.about_update_available(&info.version)
-            },
-            accent_blue(),
-        ),
+                (
+                    IconName::Download,
+                    accent_blue(),
+                    if update.can_self_apply {
+                        t.about_update_available_self_apply(&update.version)
+                    } else {
+                        t.about_update_available(&update.version)
+                    },
+                    accent_blue(),
+                )
+            }
+        }
         UpdateCheckState::Failed(err) => (
             IconName::Info,
             accent_red(),
@@ -910,18 +919,25 @@ fn render_about_settings(
             accent_red(),
         ),
     };
-    // An in-progress or failed install takes precedence over the last check result.
+    // An in-progress, staged, or failed install takes precedence over the last check result.
     let (status_icon, status_icon_col, status_text, status_text_col) = match &ws.update_install {
         UpdateInstallState::Idle => check_status,
         UpdateInstallState::Downloading {
             version,
             downloaded,
             total,
+            ..
         } => (
             IconName::Download,
             accent_amber(),
             t.about_update_downloading(version, progress_percent(*downloaded, *total)),
             text_secondary(),
+        ),
+        UpdateInstallState::ReadyToInstall { version, .. } => (
+            IconName::CircleCheck,
+            accent_green(),
+            t.update_modal_ready_title(version),
+            accent_green(),
         ),
         UpdateInstallState::Installing { version } => (
             IconName::RefreshCw,
@@ -929,15 +945,44 @@ fn render_about_settings(
             t.about_update_installing(version),
             text_secondary(),
         ),
-        UpdateInstallState::Failed(msg) => {
-            (IconName::Info, accent_red(), msg.clone(), accent_red())
+        UpdateInstallState::Failed { message, .. } => (
+            IconName::Info,
+            accent_red(),
+            message.clone(),
+            accent_red(),
+        ),
+    };
+
+    let open_modal_action: Option<(IconName, String)> = match &ws.update_install {
+        UpdateInstallState::Downloading { .. } => Some((
+            IconName::Download,
+            t.about_view_download_progress_btn().to_string(),
+        )),
+        UpdateInstallState::ReadyToInstall { version, .. } => {
+            Some((IconName::RefreshCw, t.about_restart_to_update_btn(version)))
         }
+        UpdateInstallState::Installing { .. } => None,
+        UpdateInstallState::Failed { .. } => match &ws.update_state {
+            UpdateCheckState::UpdateAvailable { update, .. } => {
+                Some((IconName::Download, t.about_view_update_btn(&update.version)))
+            }
+            _ => Some((
+                IconName::Info,
+                t.titlebar_update_failed_label().to_string(),
+            )),
+        },
+        UpdateInstallState::Idle => match &ws.update_state {
+            UpdateCheckState::UpdateAvailable { update, .. } => {
+                Some((IconName::Download, t.about_view_update_btn(&update.version)))
+            }
+            _ => None,
+        },
     };
 
     let updates_card = v_flex()
         .w_full()
         .p_3p5()
-        .gap_2()
+        .gap_2p5()
         .rounded(px(10.0))
         .bg(bg_elevated())
         .border_1()
@@ -958,21 +1003,15 @@ fn render_about_settings(
                     h_flex()
                         .gap_1p5()
                         .items_center()
-                        .when_some(available_release, |el, info| {
-                            let label = if info.can_self_apply {
-                                t.about_install_update_btn(&info.version)
-                            } else {
-                                t.about_download_update_btn(&info.version)
-                            };
+                        .when_some(open_modal_action, |el, (icon, label)| {
                             el.child(
-                                Button::new("about-download-update-btn")
+                                Button::new("about-open-update-modal-btn")
                                     .xsmall()
                                     .primary()
-                                    .icon(IconName::Download)
+                                    .icon(icon)
                                     .label(label)
-                                    .disabled(install_busy)
-                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                        this.start_update_install(cx);
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.open_update_modal(cx);
                                     })),
                             )
                         })
@@ -984,7 +1023,7 @@ fn render_about_settings(
                                 .label(t.about_check_update_btn(is_checking))
                                 .disabled(is_checking || install_busy)
                                 .on_click(cx.listener(|this, _ev, _win, cx| {
-                                    this.trigger_update_check(true, cx);
+                                    this.trigger_update_check(true, true, cx);
                                 })),
                         ),
                 ),
@@ -1000,6 +1039,49 @@ fn render_about_settings(
                         .text_xs()
                         .text_color(status_text_col)
                         .child(status_text),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .pt_2p5()
+                .border_t_1()
+                .border_color(border_subtle())
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_primary())
+                                .child(t.about_auto_check_updates_label()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(text_muted())
+                                .child(t.about_auto_check_updates_desc()),
+                        ),
+                )
+                .child(
+                    Switch::new("about-auto-check-updates-switch")
+                        .small()
+                        .checked(auto_check_enabled)
+                        .color(accent_blue())
+                        .label(if auto_check_enabled {
+                            t.about_auto_check_on()
+                        } else {
+                            t.about_auto_check_off()
+                        })
+                        .on_click(cx.listener(move |this, _checked: &bool, _win, cx| {
+                            this.set_auto_check_updates(!auto_check_enabled, cx);
+                        })),
                 ),
         );
 

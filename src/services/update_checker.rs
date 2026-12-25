@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use rustduck_updater::{
     AppKind, AvailableUpdate, CheckConfig, CheckOutcome, DownloadError, DownloadProgress,
-    ProxyConfig, StagedUpdate, TargetArtifact,
+    ProxyConfig, StagedUpdate, TargetArtifact, UpdateState,
 };
 
 use crate::i18n::i18n;
+use crate::models::{TransferStatus, TransferTask};
 use crate::storage::proxy::ResolvedProxy;
 
 pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/CyberTianzun/Rustduck/releases";
@@ -27,8 +28,19 @@ pub enum UpdateCheckState {
     },
     /// A newer stable release was found in the verified manifest. `can_self_apply` and
     /// `artifact` say whether it can be downloaded and installed in place on this platform.
-    UpdateAvailable(AvailableUpdate),
+    /// `skipped` is `true` when an automatic check matched a user-skipped version.
+    UpdateAvailable {
+        update: AvailableUpdate,
+        skipped: bool,
+    },
     Failed(String),
+}
+
+/// Distinguishes a current download/apply failure from a rollback error reported on startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateFailureKind {
+    DownloadOrApply,
+    PreviousRollback,
 }
 
 /// Progress of an in-place download + install started from the UI.
@@ -40,16 +52,29 @@ pub enum UpdateInstallState {
         version: String,
         downloaded: u64,
         total: u64,
+        bytes_per_sec: u64,
+    },
+    /// Download verified and staged; awaiting user confirmation before restarting and applying.
+    ReadyToInstall {
+        version: String,
+        active_transfers: usize,
     },
     /// Download verified and staged; the apply helper is being launched and the app will quit.
     Installing { version: String },
     /// The last install attempt (or a previous run's apply helper) failed.
-    Failed(String),
+    Failed {
+        message: String,
+        release_url: Option<String>,
+        kind: UpdateFailureKind,
+    },
 }
 
 impl UpdateInstallState {
     pub fn is_busy(&self) -> bool {
-        matches!(self, Self::Downloading { .. } | Self::Installing { .. })
+        matches!(
+            self,
+            Self::Downloading { .. } | Self::ReadyToInstall { .. } | Self::Installing { .. }
+        )
     }
 }
 
@@ -61,11 +86,84 @@ pub struct PreparedUpdate {
     pub cache_root: PathBuf,
 }
 
-/// Maps a signed-manifest check outcome to the UI state.
+/// Outcome of downloading, verifying, and staging an update package.
+#[derive(Debug)]
+pub enum UpdatePrepareOutcome {
+    Prepared(PreparedUpdate),
+    Cancelled,
+    Failed(String),
+}
+
+/// Decides whether a verified download should apply immediately or wait for confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadCompletionAction {
+    ApplyAndQuit,
+    StageReadyToInstall { active_transfers: usize },
+}
+
+/// Counts queued or in-progress file transfers that would be interrupted by an app restart.
+pub fn count_active_transfers(tasks: &[TransferTask]) -> usize {
+    tasks
+        .iter()
+        .filter(|t| matches!(t.status, TransferStatus::Queued | TransferStatus::InProgress))
+        .count()
+}
+
+/// Only quits and applies immediately when the update modal is visible and no transfers are active.
+/// Background downloads (`modal_open == false`) never silently quit the app.
+pub fn resolve_download_completion_action(
+    modal_open: bool,
+    active_transfers: usize,
+) -> DownloadCompletionAction {
+    if modal_open && active_transfers == 0 {
+        DownloadCompletionAction::ApplyAndQuit
+    } else {
+        DownloadCompletionAction::StageReadyToInstall { active_transfers }
+    }
+}
+
+/// Guards async download progress and completion callbacks against stale/cancelled generations.
+pub fn is_current_download_generation(active_generation: u64, callback_generation: u64) -> bool {
+    active_generation == callback_generation
+}
+
+/// Takes ownership of a staged update for immediate apply handoff, keeping its staging directory
+/// intact so the detached `--apply-update` helper can consume it after quit.
+pub fn take_for_apply(slot: &mut Option<PreparedUpdate>) -> Option<PreparedUpdate> {
+    slot.take()
+}
+
+/// Deletes the temporary staging directory of an unconsumed [`PreparedUpdate`].
+/// Blocking; call off the GPUI main thread (except during app quit cleanup).
+pub fn discard_prepared_update(prepared: PreparedUpdate) {
+    let _ = std::fs::remove_dir_all(&prepared.staged.staging_dir);
+}
+
+/// Takes and removes any unconsumed staged update stored in `slot`.
+/// Returns `true` if a staged update was present and removed.
+pub fn discard_staged_update(slot: &mut Option<PreparedUpdate>) -> bool {
+    if let Some(prepared) = slot.take() {
+        discard_prepared_update(prepared);
+        true
+    } else {
+        false
+    }
+}
+
+/// Persists `version` as the skipped update version in the updater state file.
+/// Blocking; call off the GPUI main thread.
+pub fn skip_update_version(version: &str) -> anyhow::Result<()> {
+    let state_path = UpdateState::default_path(UPDATER_APP)?;
+    let _ = UpdateState::set_skipped_version(&state_path, Some(version.to_string()))?;
+    Ok(())
+}
+
+/// Maps a signed-manifest check outcome to the UI state, preserving the `skipped` flag.
 pub fn state_from_outcome(outcome: CheckOutcome) -> UpdateCheckState {
     match outcome {
-        // Rustduck has no "skip this version" UI, so nothing is ever skipped; always show it.
-        CheckOutcome::UpdateAvailable { update, .. } => UpdateCheckState::UpdateAvailable(update),
+        CheckOutcome::UpdateAvailable { update, skipped } => {
+            UpdateCheckState::UpdateAvailable { update, skipped }
+        }
         CheckOutcome::UpToDate { checked_at, .. } => UpdateCheckState::UpToDate {
             checked_at_unix: i64::try_from(checked_at).unwrap_or(i64::MAX),
         },
@@ -94,13 +192,19 @@ pub async fn check_signed_manifest(
 }
 
 /// Checks that the install location is writable, downloads the pinned archive (size + SHA-256
-/// verified), stages it, and re-checks writability. Errors are localized for direct display.
+/// verified), stages it, and re-checks writability. Cancellations return
+/// [`UpdatePrepareOutcome::Cancelled`]; failures carry localized messages for direct display.
 pub async fn download_and_prepare_update(
     current_version: &str,
     update_version: &str,
     artifact: &TargetArtifact,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
     on_progress: impl Fn(DownloadProgress) + Send + 'static,
-) -> Result<PreparedUpdate, String> {
+) -> UpdatePrepareOutcome {
+    if *cancel_rx.borrow() {
+        return UpdatePrepareOutcome::Cancelled;
+    }
+
     let t = i18n();
     let preflight = tokio::task::spawn_blocking(|| -> Result<(PathBuf, PathBuf), String> {
         let t = i18n();
@@ -112,29 +216,52 @@ pub async fn download_and_prepare_update(
             .map_err(|e| t.update_error_cache_dir(&format!("{e:#}")))?;
         Ok((target_exe, cache_root))
     })
-    .await
-    .map_err(|e| t.update_error_other(&format!("preflight task failed: {e}")))?;
-    let (target_exe, cache_root) = preflight?;
+    .await;
+    let (target_exe, cache_root) = match preflight {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(msg)) => return UpdatePrepareOutcome::Failed(msg),
+        Err(e) => {
+            return UpdatePrepareOutcome::Failed(
+                t.update_error_other(&format!("preflight task failed: {e}")),
+            );
+        }
+    };
+
+    if *cancel_rx.borrow() {
+        return UpdatePrepareOutcome::Cancelled;
+    }
 
     let proxy = map_resolved_proxy_to_updater(&crate::storage::proxy::resolve_global_proxy());
     let client =
-        rustduck_updater::build_download_http_client_with_proxy(current_version, false, &proxy)
-            .map_err(|e| t.update_error_other(&format!("{e:#}")))?;
+        match rustduck_updater::build_download_http_client_with_proxy(current_version, false, &proxy)
+        {
+            Ok(client) => client,
+            Err(e) => {
+                return UpdatePrepareOutcome::Failed(t.update_error_other(&format!("{e:#}")));
+            }
+        };
 
-    // Nothing in the UI cancels a running download; keep the sender alive for the whole
-    // download so the receiver never observes a closed channel.
-    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let staged = rustduck_updater::download_and_stage(
+    let staged = match rustduck_updater::download_and_stage(
         &client,
         UPDATER_APP,
         update_version,
         artifact,
         &cache_root,
-        cancel_rx,
+        cancel_rx.clone(),
         on_progress,
     )
     .await
-    .map_err(|e| format_download_error(&e))?;
+    {
+        Ok(staged) => staged,
+        Err(DownloadError::Cancelled) => return UpdatePrepareOutcome::Cancelled,
+        Err(e) => return UpdatePrepareOutcome::Failed(format_download_error(&e)),
+    };
+
+    if *cancel_rx.borrow() {
+        let staging_dir = staged.staging_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging_dir)).await;
+        return UpdatePrepareOutcome::Cancelled;
+    }
 
     let check_target = target_exe.clone();
     let post_check = tokio::task::spawn_blocking(move || {
@@ -146,10 +273,16 @@ pub async fn download_and_prepare_update(
     if let Err(msg) = post_check {
         let staging_dir = staged.staging_dir.clone();
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging_dir)).await;
-        return Err(msg);
+        return UpdatePrepareOutcome::Failed(msg);
     }
 
-    Ok(PreparedUpdate {
+    if *cancel_rx.borrow() {
+        let staging_dir = staged.staging_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging_dir)).await;
+        return UpdatePrepareOutcome::Cancelled;
+    }
+
+    UpdatePrepareOutcome::Prepared(PreparedUpdate {
         staged,
         target_exe,
         cache_root,
@@ -211,14 +344,27 @@ mod tests {
     }
 
     #[test]
-    fn test_state_from_outcome_maps_available_and_up_to_date() {
-        let update = sample_update(false);
+    fn test_state_from_outcome_preserves_skipped_flag() {
+        let update = sample_update(true);
         assert_eq!(
             state_from_outcome(CheckOutcome::UpdateAvailable {
                 update: update.clone(),
                 skipped: true,
             }),
-            UpdateCheckState::UpdateAvailable(update)
+            UpdateCheckState::UpdateAvailable {
+                update: update.clone(),
+                skipped: true,
+            }
+        );
+        assert_eq!(
+            state_from_outcome(CheckOutcome::UpdateAvailable {
+                update: update.clone(),
+                skipped: false,
+            }),
+            UpdateCheckState::UpdateAvailable {
+                update,
+                skipped: false,
+            }
         );
         assert_eq!(
             state_from_outcome(CheckOutcome::UpToDate {
@@ -232,19 +378,159 @@ mod tests {
     }
 
     #[test]
-    fn test_progress_percent_and_install_busy() {
+    fn test_install_state_is_busy_covers_downloading_ready_and_installing() {
         assert_eq!(progress_percent(0, 0), 0);
         assert_eq!(progress_percent(50, 200), 25);
         assert_eq!(progress_percent(300, 200), 100);
         assert_eq!(progress_percent(u64::MAX, u64::MAX), 100);
+
         assert!(!UpdateInstallState::Idle.is_busy());
-        assert!(!UpdateInstallState::Failed("x".into()).is_busy());
         assert!(
-            UpdateInstallState::Installing {
-                version: "0.4.0".into()
+            !UpdateInstallState::Failed {
+                message: "boom".into(),
+                release_url: Some(GITHUB_RELEASES_PAGE_URL.into()),
+                kind: UpdateFailureKind::DownloadOrApply,
             }
             .is_busy()
         );
+        assert!(
+            !UpdateInstallState::Failed {
+                message: "rolled back".into(),
+                release_url: None,
+                kind: UpdateFailureKind::PreviousRollback,
+            }
+            .is_busy()
+        );
+        assert!(
+            UpdateInstallState::Downloading {
+                version: "0.5.0".into(),
+                downloaded: 100,
+                total: 1000,
+                bytes_per_sec: 512,
+            }
+            .is_busy()
+        );
+        assert!(
+            UpdateInstallState::ReadyToInstall {
+                version: "0.5.0".into(),
+                active_transfers: 2,
+            }
+            .is_busy()
+        );
+        assert!(
+            UpdateInstallState::Installing {
+                version: "0.5.0".into(),
+            }
+            .is_busy()
+        );
+    }
+
+    #[test]
+    fn test_count_active_transfers_counts_only_queued_and_in_progress() {
+        use crate::models::{TransferDirection, TransferStatus, TransferTask};
+        use uuid::Uuid;
+
+        let make_task = |status: TransferStatus| TransferTask {
+            id: Uuid::new_v4(),
+            file_name: "file.bin".into(),
+            source_path: "/src/file.bin".into(),
+            dest_path: "/dst/file.bin".into(),
+            direction: TransferDirection::Download,
+            total_bytes: 1024,
+            transferred_bytes: 256,
+            speed_bytes_per_sec: 0,
+            status,
+            can_pause_resume: true,
+        };
+
+        let tasks = vec![
+            make_task(TransferStatus::Queued),
+            make_task(TransferStatus::InProgress),
+            make_task(TransferStatus::Paused),
+            make_task(TransferStatus::Completed),
+            make_task(TransferStatus::Failed("err".into())),
+            make_task(TransferStatus::Cancelled),
+            make_task(TransferStatus::InProgress),
+        ];
+        assert_eq!(count_active_transfers(&tasks), 3);
+        assert_eq!(count_active_transfers(&[]), 0);
+    }
+
+    #[test]
+    fn test_resolve_download_completion_action_respects_modal_visibility_and_transfers() {
+        assert_eq!(
+            resolve_download_completion_action(true, 0),
+            DownloadCompletionAction::ApplyAndQuit
+        );
+        assert_eq!(
+            resolve_download_completion_action(true, 2),
+            DownloadCompletionAction::StageReadyToInstall {
+                active_transfers: 2
+            }
+        );
+        assert_eq!(
+            resolve_download_completion_action(false, 0),
+            DownloadCompletionAction::StageReadyToInstall {
+                active_transfers: 0
+            }
+        );
+        assert_eq!(
+            resolve_download_completion_action(false, 1),
+            DownloadCompletionAction::StageReadyToInstall {
+                active_transfers: 1
+            }
+        );
+    }
+
+    #[test]
+    fn test_take_or_cleanup_prepared_update_preserves_on_apply_and_removes_on_normal_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let apply_staging = tmp.path().join("staging-apply");
+        std::fs::create_dir_all(&apply_staging).unwrap();
+        let apply_bin = apply_staging.join("staged-bin");
+        std::fs::write(&apply_bin, b"binary").unwrap();
+        let mut apply_slot = Some(PreparedUpdate {
+            staged: StagedUpdate {
+                staging_dir: apply_staging.clone(),
+                binary_path: apply_bin,
+            },
+            target_exe: tmp.path().join("rustduck"),
+            cache_root: tmp.path().to_path_buf(),
+        });
+
+        let taken = take_for_apply(&mut apply_slot);
+        assert!(taken.is_some());
+        assert!(apply_slot.is_none());
+        assert!(apply_staging.exists());
+        // Calling discard_staged_update after take_for_apply must be a no-op and preserve staging_dir
+        assert!(!discard_staged_update(&mut apply_slot));
+        assert!(apply_staging.exists());
+
+        let drop_staging = tmp.path().join("staging-discard");
+        std::fs::create_dir_all(&drop_staging).unwrap();
+        let drop_bin = drop_staging.join("staged-bin");
+        std::fs::write(&drop_bin, b"binary").unwrap();
+        let mut drop_slot = Some(PreparedUpdate {
+            staged: StagedUpdate {
+                staging_dir: drop_staging.clone(),
+                binary_path: drop_bin,
+            },
+            target_exe: tmp.path().join("rustduck"),
+            cache_root: tmp.path().to_path_buf(),
+        });
+
+        assert!(discard_staged_update(&mut drop_slot));
+        assert!(drop_slot.is_none());
+        assert!(!drop_staging.exists());
+    }
+
+    #[test]
+    fn test_is_current_download_generation_rejects_stale_callbacks() {
+        assert!(is_current_download_generation(1, 1));
+        assert!(!is_current_download_generation(2, 1));
+        assert!(!is_current_download_generation(2, 0));
+        assert!(is_current_download_generation(42, 42));
     }
 
     #[test]

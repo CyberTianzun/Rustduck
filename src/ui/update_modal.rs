@@ -1,4 +1,948 @@
+use crate::i18n::i18n;
+use crate::models::format_bytes;
+use crate::services::update_checker::{
+    GITHUB_RELEASES_PAGE_URL, UpdateCheckState, UpdateFailureKind, UpdateInstallState,
+    progress_percent,
+};
+use crate::ui::settings_modal::APP_VERSION;
+use crate::ui::workspace::RustduckWorkspace;
+use crate::ui::{
+    accent_amber, accent_blue, accent_green, accent_red, bg_canvas, bg_elevated, bg_panel,
+    border_strong, border_subtle, text_muted, text_primary, text_secondary,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, Context, FontWeight, IntoElement, MouseButton, div, img, prelude::*, px,
+};
 use std::time::Instant;
+
+pub const UPDATE_MODAL_WIDTH_PX: f32 = 560.0;
+pub const UPDATE_MODAL_MAX_HEIGHT_PX: f32 = 540.0;
+pub const UPDATE_NOTES_MAX_HEIGHT_PX: f32 = 240.0;
+
+/// Policy describing what clicking backdrop, close button, or pressing Esc does for the update modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalCloseAction {
+    Ignore,
+    HideOnly,
+    CloseAndClearFailure,
+    Close,
+}
+
+/// Resolves modal dismiss semantics for the current [`UpdateInstallState`].
+pub fn resolve_modal_close_action(state: &UpdateInstallState) -> ModalCloseAction {
+    match state {
+        UpdateInstallState::Installing { .. } => ModalCloseAction::Ignore,
+        UpdateInstallState::Downloading { .. } => ModalCloseAction::HideOnly,
+        UpdateInstallState::Failed { .. } => ModalCloseAction::CloseAndClearFailure,
+        UpdateInstallState::Idle | UpdateInstallState::ReadyToInstall { .. } => {
+            ModalCloseAction::Close
+        }
+    }
+}
+
+/// Renders the standalone Sparkle-style software update modal across all 7 lifecycle states.
+pub fn render_update_modal(
+    ws: &RustduckWorkspace,
+    active_transfer_count: usize,
+    cx: &mut Context<RustduckWorkspace>,
+) -> AnyElement {
+    let t = i18n();
+    let is_installing = matches!(ws.update_install, UpdateInstallState::Installing { .. });
+
+    let header = h_flex()
+        .w_full()
+        .h(px(46.0))
+        .px_4()
+        .bg(bg_panel())
+        .border_b_1()
+        .border_color(border_subtle())
+        .justify_between()
+        .items_center()
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(img("icons/brand_logo.png").size(px(20.0)))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(text_primary())
+                        .child(t.update_modal_title()),
+                ),
+        )
+        .when(!is_installing, |hdr| {
+            hdr.child(
+                Button::new("close-update-modal")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .icon(IconName::X)
+                    .tooltip(t.update_modal_close_btn())
+                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                        this.close_update_modal(cx);
+                    })),
+            )
+        });
+
+    let (body_el, footer_el): (AnyElement, Option<AnyElement>) = match &ws.update_install {
+        // Status 6: Installing (closing disabled)
+        UpdateInstallState::Installing { version } => {
+            let body = v_flex()
+                .w_full()
+                .py_8()
+                .gap_3()
+                .items_center()
+                .justify_center()
+                .child(Spinner::new().large().color(accent_blue()))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_primary())
+                        .child(t.about_update_installing(version)),
+                )
+                .into_any_element();
+            (body, None)
+        }
+        // Status 5: ReadyToInstall (reacting live to active_transfer_count)
+        UpdateInstallState::ReadyToInstall { version, .. } => {
+            let has_active_transfers = active_transfer_count > 0;
+            let card_border = if has_active_transfers {
+                accent_amber()
+            } else {
+                accent_green()
+            };
+            let card_icon = if has_active_transfers {
+                IconName::Info
+            } else {
+                IconName::CircleCheck
+            };
+            let desc = if has_active_transfers {
+                t.update_modal_ready_active_transfers_desc(version, active_transfer_count)
+            } else {
+                t.update_modal_ready_no_transfers_desc(version)
+            };
+
+            let body = v_flex()
+                .w_full()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .p_3p5()
+                        .gap_3()
+                        .rounded(px(10.0))
+                        .bg(bg_panel())
+                        .border_1()
+                        .border_color(card_border)
+                        .items_start()
+                        .child(
+                            div()
+                                .pt_0p5()
+                                .flex_shrink_0()
+                                .child(Icon::new(card_icon).small().text_color(card_border)),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(text_primary())
+                                        .child(t.update_modal_ready_title(version)),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_xs()
+                                        .text_color(text_secondary())
+                                        .child(desc),
+                                ),
+                        ),
+                )
+                .into_any_element();
+
+            let restart_btn = if has_active_transfers {
+                Button::new("update-modal-confirm-restart")
+                    .small()
+                    .danger()
+                    .icon(IconName::RefreshCw)
+                    .label(t.update_modal_abort_transfers_and_restart_btn())
+                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                        this.confirm_restart_to_apply_update(cx);
+                    }))
+            } else {
+                Button::new("update-modal-confirm-restart")
+                    .small()
+                    .primary()
+                    .icon(IconName::RefreshCw)
+                    .label(t.update_modal_restart_now_btn())
+                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                        this.confirm_restart_to_apply_update(cx);
+                    }))
+            };
+
+            let footer = h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("update-modal-cancel-staged")
+                        .small()
+                        .ghost()
+                        .label(t.update_modal_cancel_install_btn())
+                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                            this.cancel_staged_update_install(cx);
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("update-modal-restart-later")
+                                .small()
+                                .secondary()
+                                .label(t.update_modal_restart_later_btn())
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.close_update_modal(cx);
+                                })),
+                        )
+                        .child(restart_btn),
+                )
+                .into_any_element();
+
+            (body, Some(footer))
+        }
+        // Status 4: Downloading
+        UpdateInstallState::Downloading {
+            version,
+            downloaded,
+            total,
+            bytes_per_sec,
+        } => {
+            let pct = progress_percent(*downloaded, *total);
+            let bytes_label = if *total > 0 {
+                format!("{} / {}", format_bytes(*downloaded), format_bytes(*total))
+            } else {
+                format_bytes(*downloaded)
+            };
+            let speed_str = format_transfer_speed(*bytes_per_sec);
+            let right_meta = if speed_str.is_empty() {
+                format!("{pct}%")
+            } else {
+                format!("{pct}% · {speed_str}")
+            };
+
+            let progress_bar = if *total == 0 {
+                Progress::new("update-modal-download-progress")
+                    .loading(true)
+                    .color(accent_blue())
+                    .w_full()
+            } else {
+                Progress::new("update-modal-download-progress")
+                    .value(pct as f32)
+                    .color(accent_blue())
+                    .w_full()
+            };
+
+            let body = v_flex()
+                .w_full()
+                .gap_3p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_3()
+                        .items_center()
+                        .child(img("icons/brand_logo.png").size(px(36.0)))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(text_primary())
+                                        .child(t.about_update_downloading(version, pct)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(text_muted())
+                                        .child(format!("v{APP_VERSION} → v{version}")),
+                                ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .child(progress_bar)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(text_secondary())
+                                        .child(bytes_label),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(accent_blue())
+                                        .child(right_meta),
+                                ),
+                        ),
+                )
+                .when(active_transfer_count > 0, |el| {
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .p_2p5()
+                            .gap_2()
+                            .rounded(px(8.0))
+                            .bg(bg_panel())
+                            .border_1()
+                            .border_color(border_subtle())
+                            .items_start()
+                            .child(
+                                div()
+                                    .pt_0p5()
+                                    .flex_shrink_0()
+                                    .child(Icon::new(IconName::Info).xsmall().text_color(accent_blue())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(text_secondary())
+                                    .child(t.update_modal_downloading_active_transfers_hint(
+                                        active_transfer_count,
+                                    )),
+                            ),
+                    )
+                })
+                .into_any_element();
+
+            let footer = h_flex()
+                .w_full()
+                .justify_end()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("update-modal-hide-download")
+                        .small()
+                        .secondary()
+                        .label(t.update_modal_hide_download_btn())
+                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                            this.close_update_modal(cx);
+                        })),
+                )
+                .child(
+                    Button::new("update-modal-cancel-download")
+                        .small()
+                        .danger()
+                        .icon(IconName::X)
+                        .label(t.update_modal_cancel_download_btn())
+                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                            this.cancel_update_download(cx);
+                        })),
+                )
+                .into_any_element();
+
+            (body, Some(footer))
+        }
+        // Status 7a: Install or PreviousRollback Failed
+        UpdateInstallState::Failed {
+            message,
+            release_url,
+            kind,
+        } => {
+            let has_available_details = matches!(
+                ws.update_state,
+                UpdateCheckState::UpdateAvailable { .. }
+            );
+            let show_back_to_details =
+                has_available_details && *kind == UpdateFailureKind::DownloadOrApply;
+            let can_retry_download = *kind == UpdateFailureKind::DownloadOrApply
+                && matches!(
+                    &ws.update_state,
+                    UpdateCheckState::UpdateAvailable { update, .. }
+                        if update.can_self_apply && update.artifact.is_some()
+                );
+            let manual_url = release_url.clone().or_else(|| match &ws.update_state {
+                UpdateCheckState::UpdateAvailable { update, .. } => {
+                    Some(update.release_url.clone())
+                }
+                _ => None,
+            });
+
+            let body = render_error_card(message.clone());
+
+            let primary_action = if can_retry_download {
+                Button::new("update-modal-retry-download")
+                    .small()
+                    .primary()
+                    .icon(IconName::RefreshCw)
+                    .label(t.update_modal_retry_download_btn())
+                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                        this.start_update_install(cx);
+                    }))
+            } else {
+                Button::new("update-modal-recheck-after-fail")
+                    .small()
+                    .primary()
+                    .icon(IconName::RefreshCw)
+                    .label(t.update_modal_recheck_btn())
+                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                        this.trigger_update_check(true, true, cx);
+                    }))
+            };
+
+            let footer = h_flex()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(div().when(show_back_to_details, |slot| {
+                    slot.child(
+                        Button::new("update-modal-back-to-details")
+                            .small()
+                            .ghost()
+                            .label(t.update_modal_back_to_details_btn())
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.return_from_update_failure_to_details(cx);
+                            })),
+                    )
+                }))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .items_center()
+                        .when_some(manual_url, |row, url| {
+                            row.child(
+                                Button::new("update-modal-manual-download")
+                                    .small()
+                                    .secondary()
+                                    .icon(IconName::ExternalLink)
+                                    .label(t.update_modal_manual_download_btn())
+                                    .on_click(move |_ev, _win, _cx| {
+                                        RustduckWorkspace::open_url_in_browser(&url);
+                                    }),
+                            )
+                        })
+                        .child(primary_action)
+                        .child(
+                            Button::new("update-modal-close-after-fail")
+                                .small()
+                                .ghost()
+                                .label(t.update_modal_close_btn())
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.close_update_modal(cx);
+                                })),
+                        ),
+                )
+                .into_any_element();
+
+            (body, Some(footer))
+        }
+        // Install is Idle: dispatch on UpdateCheckState
+        UpdateInstallState::Idle => match &ws.update_state {
+            // Status 1: Checking
+            UpdateCheckState::Checking => {
+                let body = v_flex()
+                    .w_full()
+                    .py_8()
+                    .gap_3()
+                    .items_center()
+                    .justify_center()
+                    .child(Spinner::new().large().color(accent_blue()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(text_secondary())
+                            .child(t.about_update_checking()),
+                    )
+                    .into_any_element();
+                let footer = h_flex()
+                    .w_full()
+                    .justify_end()
+                    .items_center()
+                    .child(
+                        Button::new("update-modal-close-checking")
+                            .small()
+                            .ghost()
+                            .label(t.update_modal_close_btn())
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.close_update_modal(cx);
+                            })),
+                    )
+                    .into_any_element();
+                (body, Some(footer))
+            }
+            // Status 2: UpToDate
+            UpdateCheckState::UpToDate { .. } => {
+                let body = v_flex()
+                    .w_full()
+                    .py_7()
+                    .gap_3()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::CircleCheck)
+                            .size(px(28.0))
+                            .text_color(accent_green()),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_primary())
+                            .child(t.about_update_up_to_date(APP_VERSION)),
+                    )
+                    .into_any_element();
+                let footer = h_flex()
+                    .w_full()
+                    .justify_end()
+                    .items_center()
+                    .child(
+                        Button::new("update-modal-close-uptodate")
+                            .small()
+                            .primary()
+                            .label(t.update_modal_close_btn())
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.close_update_modal(cx);
+                            })),
+                    )
+                    .into_any_element();
+                (body, Some(footer))
+            }
+            // Idle (fallback if opened before any check has completed)
+            UpdateCheckState::Idle => {
+                let body = v_flex()
+                    .w_full()
+                    .py_7()
+                    .gap_3()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::Info)
+                            .size(px(26.0))
+                            .text_color(accent_blue()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(text_secondary())
+                            .child(t.about_update_idle_desc()),
+                    )
+                    .into_any_element();
+                let footer = h_flex()
+                    .w_full()
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("update-modal-check-from-idle")
+                            .small()
+                            .primary()
+                            .icon(IconName::RefreshCw)
+                            .label(t.update_modal_recheck_btn())
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.trigger_update_check(true, true, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("update-modal-close-idle")
+                            .small()
+                            .ghost()
+                            .label(t.update_modal_close_btn())
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.close_update_modal(cx);
+                            })),
+                    )
+                    .into_any_element();
+                (body, Some(footer))
+            }
+            // Status 7b: Check Failed
+            UpdateCheckState::Failed(err) => {
+                let body = render_error_card(t.about_update_failed(err));
+                let footer = h_flex()
+                    .w_full()
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("update-modal-manual-download-check-fail")
+                            .small()
+                            .secondary()
+                            .icon(IconName::ExternalLink)
+                            .label(t.update_modal_manual_download_btn())
+                            .on_click(|_ev, _win, _cx| {
+                                RustduckWorkspace::open_url_in_browser(GITHUB_RELEASES_PAGE_URL);
+                            }),
+                    )
+                    .child(
+                        Button::new("update-modal-recheck-check-fail")
+                            .small()
+                            .primary()
+                            .icon(IconName::RefreshCw)
+                            .label(t.update_modal_recheck_btn())
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.trigger_update_check(true, true, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("update-modal-close-check-fail")
+                            .small()
+                            .ghost()
+                            .label(t.update_modal_close_btn())
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.close_update_modal(cx);
+                            })),
+                    )
+                    .into_any_element();
+                (body, Some(footer))
+            }
+            // Status 3: UpdateAvailable + Idle
+            UpdateCheckState::UpdateAvailable { update, .. } => {
+                let release_url_header = update.release_url.clone();
+                let release_url_btn = update.release_url.clone();
+                let release_date = format_release_date(&update.pub_date)
+                    .map(|date| t.update_modal_released_on(&date));
+                let note_blocks = parse_release_notes(&update.notes);
+                let can_self_apply = update.can_self_apply && update.artifact.is_some();
+
+                let summary_card = h_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_3()
+                    .rounded(px(10.0))
+                    .bg(bg_panel())
+                    .border_1()
+                    .border_color(border_subtle())
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_3()
+                            .items_center()
+                            .child(img("icons/brand_logo.png").size(px(38.0)).flex_none())
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(text_primary())
+                                            .child(t.update_modal_available_heading()),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(99.0))
+                                                    .bg(bg_elevated())
+                                                    .border_1()
+                                                    .border_color(border_subtle())
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(accent_blue())
+                                                    .child(format!(
+                                                        "v{APP_VERSION} → v{}",
+                                                        update.version
+                                                    )),
+                                            )
+                                            .when_some(release_date, |row, date_label| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(text_muted())
+                                                        .child(date_label),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Button::new("update-modal-view-github")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::ExternalLink)
+                            .label(t.update_modal_view_on_github())
+                            .on_click(move |_ev, _win, _cx| {
+                                RustduckWorkspace::open_url_in_browser(&release_url_header);
+                            }),
+                    );
+
+                let notes_content: Vec<AnyElement> = if note_blocks.is_empty() {
+                    vec![
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(text_muted())
+                            .child(t.update_modal_release_notes_empty())
+                            .into_any_element(),
+                    ]
+                } else {
+                    note_blocks
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, block)| render_release_note_block(idx, block))
+                        .collect()
+                };
+
+                let notes_section = v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_secondary())
+                            .child(t.update_modal_release_notes_title()),
+                    )
+                    .child(
+                        v_flex()
+                            .id("update-modal-release-notes")
+                            .w_full()
+                            .min_w_0()
+                            .min_h(px(80.0))
+                            .max_h(px(UPDATE_NOTES_MAX_HEIGHT_PX))
+                            .p_3()
+                            .gap_1p5()
+                            .rounded(px(8.0))
+                            .bg(bg_canvas())
+                            .border_1()
+                            .border_color(border_subtle())
+                            .overflow_y_scrollbar()
+                            .children(notes_content),
+                    );
+
+                let body = v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_3()
+                    .child(summary_card)
+                    .child(notes_section)
+                    .into_any_element();
+
+                let primary_btn = if can_self_apply {
+                    Button::new("update-modal-download-install")
+                        .small()
+                        .primary()
+                        .icon(IconName::Download)
+                        .label(t.update_modal_download_install_btn())
+                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                            this.start_update_install(cx);
+                        }))
+                } else {
+                    Button::new("update-modal-open-release-page")
+                        .small()
+                        .primary()
+                        .icon(IconName::ExternalLink)
+                        .label(t.update_modal_open_release_page_btn())
+                        .on_click(move |_ev, _win, _cx| {
+                            RustduckWorkspace::open_url_in_browser(&release_url_btn);
+                        })
+                };
+
+                let footer = h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("update-modal-skip-version")
+                            .small()
+                            .ghost()
+                            .label(t.update_modal_skip_version_btn())
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.skip_current_available_update(cx);
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("update-modal-remind-later")
+                                    .small()
+                                    .secondary()
+                                    .label(t.update_modal_remind_later_btn())
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.close_update_modal(cx);
+                                    })),
+                            )
+                            .child(primary_btn),
+                    )
+                    .into_any_element();
+
+                (body, Some(footer))
+            }
+        },
+    };
+
+    let modal_card = v_flex()
+        .id("update-modal-card")
+        .track_focus(&ws.update_modal_focus)
+        .w(px(UPDATE_MODAL_WIDTH_PX))
+        .max_h(px(UPDATE_MODAL_MAX_HEIGHT_PX))
+        .rounded(px(12.0))
+        .bg(bg_elevated())
+        .border_1()
+        .border_color(border_strong())
+        .overflow_hidden()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_ev, _win, cx| cx.stop_propagation())
+        .child(header)
+        .child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .px_5()
+                .py_4()
+                .bg(bg_elevated())
+                .child(body_el),
+        )
+        .when_some(footer_el, |card, footer| {
+            card.child(
+                div()
+                    .w_full()
+                    .px_5()
+                    .py_3()
+                    .bg(bg_panel())
+                    .border_t_1()
+                    .border_color(border_subtle())
+                    .child(footer),
+            )
+        });
+
+    div()
+        .id("update-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.52))
+        .flex()
+        .items_center()
+        .justify_center()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|this, _ev, _win, cx| {
+            this.close_update_modal(cx);
+        }))
+        .child(modal_card)
+        .into_any_element()
+}
+
+fn render_error_card(message: String) -> AnyElement {
+    h_flex()
+        .id("update-modal-error-card")
+        .w_full()
+        .max_h(px(260.0))
+        .p_3p5()
+        .gap_3()
+        .rounded(px(10.0))
+        .bg(bg_panel())
+        .border_1()
+        .border_color(accent_red())
+        .items_start()
+        .overflow_y_scrollbar()
+        .child(
+            div()
+                .pt_0p5()
+                .flex_shrink_0()
+                .child(Icon::new(IconName::Info).small().text_color(accent_red())),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(accent_red())
+                .child(message),
+        )
+        .into_any_element()
+}
+
+fn render_release_note_block(idx: usize, block: ReleaseNoteBlock) -> AnyElement {
+    match block {
+        ReleaseNoteBlock::Heading { level, text } => {
+            let el = div()
+                .w_full()
+                .min_w_0()
+                .when(idx > 0, |d| d.pt_1p5())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(text_primary());
+            if level <= 2 {
+                el.text_sm().child(text).into_any_element()
+            } else {
+                el.text_xs().child(text).into_any_element()
+            }
+        }
+        ReleaseNoteBlock::Bullet(text) => h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .items_start()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(accent_blue())
+                    .child("•"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(text_secondary())
+                    .child(text),
+            )
+            .into_any_element(),
+        ReleaseNoteBlock::Paragraph(text) => div()
+            .w_full()
+            .min_w_0()
+            .text_xs()
+            .text_color(text_secondary())
+            .child(text)
+            .into_any_element(),
+    }
+}
 
 /// Structured block parsed from GitHub Release markdown notes for native rendering
 /// inside the update dialog.
@@ -295,5 +1239,69 @@ mod tests {
         assert_eq!(tracker.record(3_145_728, t0 + Duration::from_secs(2)), 0);
         // Byte count reset (e.g. retry) saturates safely to 0
         assert_eq!(tracker.record(0, t0 + Duration::from_secs(3)), 0);
+    }
+
+    #[test]
+    fn test_update_modal_close_policy() {
+        use crate::services::update_checker::{UpdateFailureKind, UpdateInstallState};
+
+        assert_eq!(
+            resolve_modal_close_action(&UpdateInstallState::Installing {
+                version: "0.5.0".into(),
+            }),
+            ModalCloseAction::Ignore
+        );
+        assert_eq!(
+            resolve_modal_close_action(&UpdateInstallState::Downloading {
+                version: "0.5.0".into(),
+                downloaded: 50,
+                total: 100,
+                bytes_per_sec: 1024,
+            }),
+            ModalCloseAction::HideOnly
+        );
+        assert_eq!(
+            resolve_modal_close_action(&UpdateInstallState::Failed {
+                message: "disk full".into(),
+                release_url: None,
+                kind: UpdateFailureKind::DownloadOrApply,
+            }),
+            ModalCloseAction::CloseAndClearFailure
+        );
+        assert_eq!(
+            resolve_modal_close_action(&UpdateInstallState::Failed {
+                message: "rollback".into(),
+                release_url: None,
+                kind: UpdateFailureKind::PreviousRollback,
+            }),
+            ModalCloseAction::CloseAndClearFailure
+        );
+        assert_eq!(
+            resolve_modal_close_action(&UpdateInstallState::Idle),
+            ModalCloseAction::Close
+        );
+        assert_eq!(
+            resolve_modal_close_action(&UpdateInstallState::ReadyToInstall {
+                version: "0.5.0".into(),
+                active_transfers: 1,
+            }),
+            ModalCloseAction::Close
+        );
+    }
+
+    #[test]
+    fn test_update_modal_layout_and_scroll_constraints() {
+        let prod_src = include_str!("update_modal.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source before #[cfg(test)]");
+        assert!(
+            prod_src.contains("UPDATE_MODAL_WIDTH_PX: f32 = 560.0"),
+            "Update modal width must be defined at 560px"
+        );
+        assert!(
+            prod_src.contains("overflow_y_scrollbar()"),
+            "Update modal release notes must use overflow_y_scrollbar()"
+        );
     }
 }
