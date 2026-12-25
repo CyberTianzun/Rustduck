@@ -5,6 +5,7 @@ pub mod native_file_list;
 pub mod new_tab_view;
 pub mod settings_modal;
 pub mod transfer_drawer;
+pub mod update_modal;
 pub mod workspace;
 
 use crate::models::{FileEntry, FileKind, ProtocolKind};

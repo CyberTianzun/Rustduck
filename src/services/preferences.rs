@@ -229,10 +229,16 @@ impl ThemePreference {
     }
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPreferences {
     pub language: AppLanguage,
     pub theme: ThemePreference,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub last_update_check_unix: Option<i64>,
     #[serde(default)]
@@ -254,6 +260,7 @@ impl AppPreferences {
         Self {
             language: AppLanguage::detect_system_language(),
             theme: ThemePreference::System,
+            auto_check_updates: true,
             last_update_check_unix: None,
             s3_default_acl: S3UploadAcl::BucketDefault,
             local_startup_mode: LocalStartupDirMode::RememberLast,
@@ -332,6 +339,11 @@ impl PreferencesStore {
 
     pub fn set_last_update_check_unix(&mut self, timestamp_unix: i64) -> anyhow::Result<()> {
         self.prefs.last_update_check_unix = Some(timestamp_unix);
+        self.save()
+    }
+
+    pub fn set_auto_check_updates(&mut self, enabled: bool) -> anyhow::Result<()> {
+        self.prefs.auto_check_updates = enabled;
         self.save()
     }
 
@@ -599,5 +611,29 @@ mod tests {
             GlobalProxyMode::Custom
         );
         assert_eq!(reloaded2.preferences().global_proxy_url, "127.0.0.1:7890");
+    }
+
+    #[test]
+    fn test_auto_check_updates_default_persistence_and_legacy_json_compat() {
+        assert!(AppPreferences::system_defaults().auto_check_updates);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        // Legacy preferences.json lacking `auto_check_updates` must default to true
+        std::fs::write(&path, r#"{"language":"zh-CN","theme":"dark"}"#).unwrap();
+
+        let mut store = PreferencesStore::load_or_init(path.clone()).unwrap();
+        assert!(store.preferences().auto_check_updates);
+
+        store.set_auto_check_updates(false).unwrap();
+        assert!(!store.preferences().auto_check_updates);
+
+        let reloaded = PreferencesStore::load_or_init(path.clone()).unwrap();
+        assert!(!reloaded.preferences().auto_check_updates);
+
+        let mut store2 = reloaded;
+        store2.set_auto_check_updates(true).unwrap();
+        let reloaded2 = PreferencesStore::load_or_init(path).unwrap();
+        assert!(reloaded2.preferences().auto_check_updates);
     }
 }

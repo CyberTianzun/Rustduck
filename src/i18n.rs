@@ -641,6 +641,323 @@ impl I18n {
         }
     }
 
+    // --- macOS App Menu & Sparkle-Style Update Experience ---
+    pub fn menu_check_for_updates(&self) -> &'static str {
+        if self.is_zh() {
+            "检查更新…"
+        } else {
+            "Check for Updates…"
+        }
+    }
+
+    pub fn about_auto_check_updates_label(&self) -> &'static str {
+        if self.is_zh() {
+            "自动检查更新"
+        } else {
+            "Automatically check for updates"
+        }
+    }
+
+    pub fn about_auto_check_updates_desc(&self) -> &'static str {
+        if self.is_zh() {
+            "启动时与每日后台自动检查 GitHub Releases 新版本"
+        } else {
+            "Automatically check GitHub Releases on launch and daily in the background"
+        }
+    }
+
+    pub fn about_auto_check_on(&self) -> &'static str {
+        if self.is_zh() {
+            "已开启"
+        } else {
+            "On"
+        }
+    }
+
+    pub fn about_auto_check_off(&self) -> &'static str {
+        if self.is_zh() {
+            "已关闭"
+        } else {
+            "Off"
+        }
+    }
+
+    pub fn about_update_skipped_desc(&self, version: &str) -> String {
+        if self.is_zh() {
+            format!("已跳过新版本 v{version}（你仍可随时查看并更新）")
+        } else {
+            format!("Skipped v{version} (you can still view and install it anytime)")
+        }
+    }
+
+    pub fn about_view_update_btn(&self, version: &str) -> String {
+        if self.is_zh() {
+            format!("查看更新 v{version}")
+        } else {
+            format!("View Update v{version}")
+        }
+    }
+
+    pub fn about_view_download_progress_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "查看下载进度"
+        } else {
+            "View Download Progress"
+        }
+    }
+
+    pub fn about_restart_to_update_btn(&self, version: &str) -> String {
+        if self.is_zh() {
+            format!("重启并更新到 v{version}")
+        } else {
+            format!("Restart to Update to v{version}")
+        }
+    }
+
+    pub fn titlebar_update_downloading_label(&self, percent: u8) -> String {
+        if self.is_zh() {
+            format!("下载更新 {percent}%")
+        } else {
+            format!("Updating {percent}%")
+        }
+    }
+
+    pub fn titlebar_update_ready_label(&self, version: &str) -> String {
+        if self.is_zh() {
+            format!("重启以更新 v{version}")
+        } else {
+            format!("Restart to Update v{version}")
+        }
+    }
+
+    pub fn titlebar_update_failed_label(&self) -> &'static str {
+        if self.is_zh() {
+            "更新失败"
+        } else {
+            "Update Failed"
+        }
+    }
+
+    pub fn titlebar_update_failed_tooltip(&self) -> &'static str {
+        if self.is_zh() {
+            "自动更新失败，点击查看详情并重试或手动下载"
+        } else {
+            "Automatic update failed — click to view details, retry, or download manually"
+        }
+    }
+
+    pub fn update_modal_title(&self) -> &'static str {
+        if self.is_zh() {
+            "软件更新"
+        } else {
+            "Software Update"
+        }
+    }
+
+    pub fn update_modal_available_heading(&self) -> &'static str {
+        if self.is_zh() {
+            "发现 Rustduck 新版本"
+        } else {
+            "A new version of Rustduck is available!"
+        }
+    }
+
+    pub fn update_modal_released_on(&self, date: &str) -> String {
+        if self.is_zh() {
+            format!("发布于 {date}")
+        } else {
+            format!("Released on {date}")
+        }
+    }
+
+    pub fn update_modal_view_on_github(&self) -> &'static str {
+        if self.is_zh() {
+            "在 GitHub 查看"
+        } else {
+            "View on GitHub"
+        }
+    }
+
+    pub fn update_modal_release_notes_title(&self) -> &'static str {
+        if self.is_zh() {
+            "更新日志"
+        } else {
+            "Release Notes"
+        }
+    }
+
+    pub fn update_modal_release_notes_empty(&self) -> &'static str {
+        if self.is_zh() {
+            "本次发布未提供更新日志，可在 GitHub Release 页面查看详情。"
+        } else {
+            "No release notes were provided for this release. View details on GitHub."
+        }
+    }
+
+    pub fn update_modal_skip_version_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "跳过此版本"
+        } else {
+            "Skip This Version"
+        }
+    }
+
+    pub fn update_modal_remind_later_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "稍后提醒"
+        } else {
+            "Remind Me Later"
+        }
+    }
+
+    pub fn update_modal_download_install_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "下载并安装"
+        } else {
+            "Download & Install"
+        }
+    }
+
+    pub fn update_modal_open_release_page_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "前往 GitHub 下载"
+        } else {
+            "Open Release Page"
+        }
+    }
+
+    pub fn update_modal_hide_download_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "隐藏到后台"
+        } else {
+            "Hide in Background"
+        }
+    }
+
+    pub fn update_modal_cancel_download_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "取消下载"
+        } else {
+            "Cancel Download"
+        }
+    }
+
+    pub fn update_modal_downloading_active_transfers_hint(&self, count: usize) -> String {
+        if self.is_zh() {
+            format!(
+                "当前有 {count} 个传输任务正在进行，更新下载会在后台静默完成，并在重启前向你确认。"
+            )
+        } else {
+            format!(
+                "{count} file transfer(s) in progress — the update downloads in the background and will ask before restarting."
+            )
+        }
+    }
+
+    pub fn update_modal_ready_title(&self, version: &str) -> String {
+        if self.is_zh() {
+            format!("v{version} 已下载并校验完成")
+        } else {
+            format!("v{version} is ready to install")
+        }
+    }
+
+    pub fn update_modal_ready_no_transfers_desc(&self, version: &str) -> String {
+        if self.is_zh() {
+            format!(
+                "更新包 v{version} 已通过 SHA-256 完整性校验，点击「立即重启并安装」即可自动更新并重新启动 Rustduck。"
+            )
+        } else {
+            format!(
+                "Update v{version} passed SHA-256 verification. Click \"Restart & Install Now\" to apply the update and relaunch Rustduck."
+            )
+        }
+    }
+
+    pub fn update_modal_ready_active_transfers_desc(&self, version: &str, count: usize) -> String {
+        if self.is_zh() {
+            format!(
+                "更新包 v{version} 已准备就绪，但当前仍有 {count} 个文件传输任务正在进行。立即重启将中止这些传输，你也可以选择稍后重启。"
+            )
+        } else {
+            format!(
+                "Update v{version} is ready, but {count} file transfer(s) are still active. Restarting now will abort them, or you can restart later."
+            )
+        }
+    }
+
+    pub fn update_modal_cancel_install_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "取消安装"
+        } else {
+            "Cancel"
+        }
+    }
+
+    pub fn update_modal_restart_later_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "稍后重启"
+        } else {
+            "Restart Later"
+        }
+    }
+
+    pub fn update_modal_restart_now_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "立即重启并安装"
+        } else {
+            "Restart & Install Now"
+        }
+    }
+
+    pub fn update_modal_abort_transfers_and_restart_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "中止传输并立即重启"
+        } else {
+            "Abort Transfers & Restart"
+        }
+    }
+
+    pub fn update_modal_back_to_details_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "返回版本详情"
+        } else {
+            "Back to Details"
+        }
+    }
+
+    pub fn update_modal_retry_download_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "重试下载"
+        } else {
+            "Retry Download"
+        }
+    }
+
+    pub fn update_modal_recheck_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "重新检查"
+        } else {
+            "Check Again"
+        }
+    }
+
+    pub fn update_modal_manual_download_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "手动下载"
+        } else {
+            "Download Manually"
+        }
+    }
+
+    pub fn update_modal_close_btn(&self) -> &'static str {
+        if self.is_zh() {
+            "关闭"
+        } else {
+            "Close"
+        }
+    }
+
     // --- Form Placeholders ---
     pub fn placeholder_search_bookmarks(&self) -> &'static str {
         if self.is_zh() {
@@ -2566,5 +2883,256 @@ mod tests {
 
         assert_eq!(zh.external_target_finder(), "访达 (Finder)");
         assert_eq!(en.external_target_finder(), "Finder");
+    }
+
+    #[test]
+    fn test_sparkle_update_modal_and_menu_i18n_strings_both_languages() {
+        let zh = I18n::new(AppLanguage::ZhCn);
+        let en = I18n::new(AppLanguage::EnUs);
+
+        // macOS menu
+        assert_eq!(zh.menu_check_for_updates(), "检查更新…");
+        assert_eq!(en.menu_check_for_updates(), "Check for Updates…");
+
+        // Static pairs: non-empty and distinct across zh-CN / en-US
+        let static_pairs: [(&str, &str, &str); 28] = [
+            (
+                "menu_check_for_updates",
+                zh.menu_check_for_updates(),
+                en.menu_check_for_updates(),
+            ),
+            (
+                "about_auto_check_updates_label",
+                zh.about_auto_check_updates_label(),
+                en.about_auto_check_updates_label(),
+            ),
+            (
+                "about_auto_check_updates_desc",
+                zh.about_auto_check_updates_desc(),
+                en.about_auto_check_updates_desc(),
+            ),
+            (
+                "about_auto_check_on",
+                zh.about_auto_check_on(),
+                en.about_auto_check_on(),
+            ),
+            (
+                "about_auto_check_off",
+                zh.about_auto_check_off(),
+                en.about_auto_check_off(),
+            ),
+            (
+                "about_view_download_progress_btn",
+                zh.about_view_download_progress_btn(),
+                en.about_view_download_progress_btn(),
+            ),
+            (
+                "titlebar_update_failed_label",
+                zh.titlebar_update_failed_label(),
+                en.titlebar_update_failed_label(),
+            ),
+            (
+                "titlebar_update_failed_tooltip",
+                zh.titlebar_update_failed_tooltip(),
+                en.titlebar_update_failed_tooltip(),
+            ),
+            (
+                "update_modal_title",
+                zh.update_modal_title(),
+                en.update_modal_title(),
+            ),
+            (
+                "update_modal_available_heading",
+                zh.update_modal_available_heading(),
+                en.update_modal_available_heading(),
+            ),
+            (
+                "update_modal_view_on_github",
+                zh.update_modal_view_on_github(),
+                en.update_modal_view_on_github(),
+            ),
+            (
+                "update_modal_release_notes_title",
+                zh.update_modal_release_notes_title(),
+                en.update_modal_release_notes_title(),
+            ),
+            (
+                "update_modal_release_notes_empty",
+                zh.update_modal_release_notes_empty(),
+                en.update_modal_release_notes_empty(),
+            ),
+            (
+                "update_modal_skip_version_btn",
+                zh.update_modal_skip_version_btn(),
+                en.update_modal_skip_version_btn(),
+            ),
+            (
+                "update_modal_remind_later_btn",
+                zh.update_modal_remind_later_btn(),
+                en.update_modal_remind_later_btn(),
+            ),
+            (
+                "update_modal_download_install_btn",
+                zh.update_modal_download_install_btn(),
+                en.update_modal_download_install_btn(),
+            ),
+            (
+                "update_modal_open_release_page_btn",
+                zh.update_modal_open_release_page_btn(),
+                en.update_modal_open_release_page_btn(),
+            ),
+            (
+                "update_modal_hide_download_btn",
+                zh.update_modal_hide_download_btn(),
+                en.update_modal_hide_download_btn(),
+            ),
+            (
+                "update_modal_cancel_download_btn",
+                zh.update_modal_cancel_download_btn(),
+                en.update_modal_cancel_download_btn(),
+            ),
+            (
+                "update_modal_cancel_install_btn",
+                zh.update_modal_cancel_install_btn(),
+                en.update_modal_cancel_install_btn(),
+            ),
+            (
+                "update_modal_restart_later_btn",
+                zh.update_modal_restart_later_btn(),
+                en.update_modal_restart_later_btn(),
+            ),
+            (
+                "update_modal_restart_now_btn",
+                zh.update_modal_restart_now_btn(),
+                en.update_modal_restart_now_btn(),
+            ),
+            (
+                "update_modal_abort_transfers_and_restart_btn",
+                zh.update_modal_abort_transfers_and_restart_btn(),
+                en.update_modal_abort_transfers_and_restart_btn(),
+            ),
+            (
+                "update_modal_back_to_details_btn",
+                zh.update_modal_back_to_details_btn(),
+                en.update_modal_back_to_details_btn(),
+            ),
+            (
+                "update_modal_retry_download_btn",
+                zh.update_modal_retry_download_btn(),
+                en.update_modal_retry_download_btn(),
+            ),
+            (
+                "update_modal_recheck_btn",
+                zh.update_modal_recheck_btn(),
+                en.update_modal_recheck_btn(),
+            ),
+            (
+                "update_modal_manual_download_btn",
+                zh.update_modal_manual_download_btn(),
+                en.update_modal_manual_download_btn(),
+            ),
+            (
+                "update_modal_close_btn",
+                zh.update_modal_close_btn(),
+                en.update_modal_close_btn(),
+            ),
+        ];
+
+        for (name, zh_val, en_val) in static_pairs {
+            assert!(!zh_val.trim().is_empty(), "{name} zh-CN must be non-empty");
+            assert!(!en_val.trim().is_empty(), "{name} en-US must be non-empty");
+            assert_ne!(zh_val, en_val, "{name} must differ between zh-CN and en-US");
+        }
+
+        // Dynamic interpolated pairs
+        let version = "0.5.0";
+        let date = "2026-12-23";
+        let percent = 64u8;
+        let count = 3usize;
+
+        let dynamic_pairs: [(&str, String, String, &str); 10] = [
+            (
+                "about_update_skipped_desc",
+                zh.about_update_skipped_desc(version),
+                en.about_update_skipped_desc(version),
+                "0.5.0",
+            ),
+            (
+                "about_view_update_btn",
+                zh.about_view_update_btn(version),
+                en.about_view_update_btn(version),
+                "0.5.0",
+            ),
+            (
+                "about_restart_to_update_btn",
+                zh.about_restart_to_update_btn(version),
+                en.about_restart_to_update_btn(version),
+                "0.5.0",
+            ),
+            (
+                "titlebar_update_downloading_label",
+                zh.titlebar_update_downloading_label(percent),
+                en.titlebar_update_downloading_label(percent),
+                "64%",
+            ),
+            (
+                "titlebar_update_ready_label",
+                zh.titlebar_update_ready_label(version),
+                en.titlebar_update_ready_label(version),
+                "0.5.0",
+            ),
+            (
+                "update_modal_released_on",
+                zh.update_modal_released_on(date),
+                en.update_modal_released_on(date),
+                date,
+            ),
+            (
+                "update_modal_downloading_active_transfers_hint",
+                zh.update_modal_downloading_active_transfers_hint(count),
+                en.update_modal_downloading_active_transfers_hint(count),
+                "3",
+            ),
+            (
+                "update_modal_ready_title",
+                zh.update_modal_ready_title(version),
+                en.update_modal_ready_title(version),
+                "0.5.0",
+            ),
+            (
+                "update_modal_ready_no_transfers_desc",
+                zh.update_modal_ready_no_transfers_desc(version),
+                en.update_modal_ready_no_transfers_desc(version),
+                "0.5.0",
+            ),
+            (
+                "update_modal_ready_active_transfers_desc",
+                zh.update_modal_ready_active_transfers_desc(version, count),
+                en.update_modal_ready_active_transfers_desc(version, count),
+                "0.5.0",
+            ),
+        ];
+
+        for (name, zh_val, en_val, expected_token) in dynamic_pairs {
+            assert!(!zh_val.trim().is_empty(), "{name} zh-CN must be non-empty");
+            assert!(!en_val.trim().is_empty(), "{name} en-US must be non-empty");
+            assert_ne!(zh_val, en_val, "{name} must differ between zh-CN and en-US");
+            assert!(
+                zh_val.contains(expected_token),
+                "{name} zh-CN `{zh_val}` should contain `{expected_token}`"
+            );
+            assert!(
+                en_val.contains(expected_token),
+                "{name} en-US `{en_val}` should contain `{expected_token}`"
+            );
+        }
+
+        // Also assert count interpolation for active transfers ready description
+        assert!(zh
+            .update_modal_ready_active_transfers_desc(version, count)
+            .contains('3'));
+        assert!(en
+            .update_modal_ready_active_transfers_desc(version, count)
+            .contains('3'));
     }
 }
