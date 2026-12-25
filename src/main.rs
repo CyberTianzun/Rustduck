@@ -8,7 +8,8 @@ use rustduck::ui::{
     RustduckAssets,
     workspace::{
         RustduckWorkspace, configure_app_lifecycle, preferred_app_quit_mode,
-        register_main_window_close_quit, workspace_window_options,
+        register_main_window_close_quit, register_workspace_menu_actions,
+        workspace_window_options,
     },
 };
 
@@ -47,7 +48,9 @@ fn main() {
         let open_task = gpui_kit::open_window(window_options, cx, |window, cx| {
             register_main_window_close_quit(window.window_handle(), cx);
             window.activate_window();
-            cx.new(|cx| RustduckWorkspace::new(window, cx))
+            let ws_entity = cx.new(|cx| RustduckWorkspace::new(window, cx));
+            register_workspace_menu_actions(ws_entity.downgrade(), cx);
+            ws_entity
         });
         cx.spawn(async move |_| {
             open_task.await.expect("Failed to open Rustduck window");

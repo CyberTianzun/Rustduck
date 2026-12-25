@@ -1,4 +1,4 @@
-use crate::i18n::{I18n, i18n, set_current_language};
+use crate::i18n::{I18n, current_language, i18n, set_current_language};
 use crate::models::{
     Bookmark, ConnectionProxyMode, FileEntry, FileKind, FtpConfig, GoogleDriveConfig,
     OneDriveConfig, ProtocolConfig, ProtocolKind, S3AddressingStyle, S3Config, S3Preset,
@@ -1408,7 +1408,7 @@ pub fn workspace_window_options(
     window_options
 }
 
-gpui_kit::actions!(rustduck, [QuitApp]);
+gpui_kit::actions!(rustduck, [QuitApp, CheckForUpdates]);
 
 /// Returns the application quit policy. Unlike GPUI's `QuitMode::Default` (which uses
 /// `QuitMode::Explicit` on macOS and leaves a windowless Dock icon), Rustduck always
@@ -1426,11 +1426,39 @@ pub fn macos_quit_keybinding() -> gpui_kit::KeyBinding {
     gpui_kit::KeyBinding::new("cmd-q", QuitApp, None)
 }
 
+pub fn build_macos_app_menus_for_language(lang: AppLanguage) -> Vec<gpui_kit::Menu> {
+    let t = I18n::new(lang);
+    vec![gpui_kit::Menu::new("Rustduck").items([
+        gpui_kit::MenuItem::action(t.menu_check_for_updates(), CheckForUpdates),
+        gpui_kit::MenuItem::separator(),
+        gpui_kit::MenuItem::action("Quit Rustduck", QuitApp),
+    ])]
+}
+
 pub fn build_macos_app_menus() -> Vec<gpui_kit::Menu> {
-    vec![
-        gpui_kit::Menu::new("Rustduck")
-            .items([gpui_kit::MenuItem::action("Quit Rustduck", QuitApp)]),
-    ]
+    build_macos_app_menus_for_language(current_language())
+}
+
+pub fn refresh_macos_app_menus(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    {
+        cx.set_menus(build_macos_app_menus());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cx;
+    }
+}
+
+pub fn register_workspace_menu_actions(
+    workspace: gpui_kit::WeakEntity<RustduckWorkspace>,
+    cx: &mut App,
+) {
+    cx.on_action(move |_: &CheckForUpdates, cx| {
+        let _ = workspace.update(cx, |ws, cx| {
+            ws.open_update_modal_and_check(cx);
+        });
+    });
 }
 
 pub fn configure_app_lifecycle(cx: &mut App) {
@@ -1441,8 +1469,8 @@ pub fn configure_app_lifecycle(cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
         cx.bind_keys([macos_quit_keybinding()]);
-        cx.set_menus(build_macos_app_menus());
     }
+    refresh_macos_app_menus(cx);
 }
 
 pub fn register_main_window_close_quit(main_window: gpui_kit::AnyWindowHandle, cx: &mut App) {
@@ -1507,6 +1535,7 @@ impl RustduckWorkspace {
         let initial_global_proxy_url = preferences_store.preferences().global_proxy_url.clone();
         let effective_initial_local = preferences_store.resolve_effective_local_dir();
         set_current_language(initial_lang);
+        refresh_macos_app_menus(cx);
         apply_theme_preference(initial_theme, Some(window), cx);
 
         cx.observe_window_appearance(window, |this, window, cx| {
@@ -2141,6 +2170,7 @@ impl RustduckWorkspace {
     pub fn set_language(&mut self, lang: AppLanguage, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.preferences_store.set_language(lang);
         set_current_language(lang);
+        refresh_macos_app_menus(cx);
         let custom_dir_placeholder = i18n().placeholder_custom_local_dir();
         self.settings_custom_local_dir_input.update(cx, |s, cx| {
             s.set_placeholder(custom_dir_placeholder, window, cx)
@@ -5178,15 +5208,94 @@ mod tests {
         let menus = build_macos_app_menus();
         assert_eq!(menus.len(), 1);
         assert_eq!(menus[0].name.as_ref(), "Rustduck");
-        assert_eq!(menus[0].items.len(), 1);
+        assert_eq!(
+            menus[0].items.len(),
+            3,
+            "Rustduck macOS app menu must contain Check for Updates, Separator, and Quit Rustduck"
+        );
+        match &menus[0].items[0] {
+            gpui_kit::MenuItem::Action { name, action, .. } => {
+                assert_eq!(name.as_ref(), i18n().menu_check_for_updates());
+                assert!(action.partial_eq(&CheckForUpdates));
+            }
+            _ => panic!("first macOS app menu item must be the Check for Updates action"),
+        }
+        assert!(
+            matches!(menus[0].items[1], gpui_kit::MenuItem::Separator),
+            "second macOS app menu item must be a separator"
+        );
+        match &menus[0].items[2] {
+            gpui_kit::MenuItem::Action { name, action, .. } => {
+                assert_eq!(name.as_ref(), "Quit Rustduck");
+                assert!(action.partial_eq(&QuitApp));
+            }
+            _ => panic!("third macOS app menu item must be the Quit Rustduck action"),
+        }
 
         let main_src = include_str!("../main.rs");
         assert!(
             main_src.contains("preferred_app_quit_mode()")
                 && main_src.contains("configure_app_lifecycle(")
-                && main_src.contains("register_main_window_close_quit("),
-            "main.rs must configure LastWindowClosed quit mode, app lifecycle menus/shortcuts, and main window close quit guard"
+                && main_src.contains("register_main_window_close_quit(")
+                && main_src.contains("register_workspace_menu_actions("),
+            "main.rs must configure LastWindowClosed quit mode, app lifecycle menus/shortcuts, main window close quit guard, and global workspace menu actions"
         );
+
+        let prod_src = include_str!("workspace.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source before #[cfg(test)]");
+        let new_src = prod_src
+            .split("impl RustduckWorkspace {")
+            .nth(1)
+            .and_then(|s| s.split("pub fn open_update_modal").next())
+            .expect("RustduckWorkspace::new body");
+        assert!(
+            new_src.contains("refresh_macos_app_menus(cx)"),
+            "RustduckWorkspace::new must sync macOS app menus with initial persisted language"
+        );
+        let set_lang_src = prod_src
+            .split("pub fn set_language(")
+            .nth(1)
+            .and_then(|s| s.split("pub fn toggle_language(").next())
+            .expect("RustduckWorkspace::set_language body");
+        assert!(
+            set_lang_src.contains("refresh_macos_app_menus(cx)"),
+            "RustduckWorkspace::set_language must refresh macOS app menus on runtime language switch"
+        );
+    }
+
+    #[test]
+    fn test_macos_app_menus_bilingual_labels_and_order() {
+        for (lang, expected_check_label) in [
+            (AppLanguage::ZhCn, "检查更新…"),
+            (AppLanguage::EnUs, "Check for Updates…"),
+        ] {
+            let menus = build_macos_app_menus_for_language(lang);
+            assert_eq!(menus.len(), 1);
+            assert_eq!(menus[0].name.as_ref(), "Rustduck");
+            assert_eq!(menus[0].items.len(), 3);
+
+            match &menus[0].items[0] {
+                gpui_kit::MenuItem::Action { name, action, .. } => {
+                    assert_eq!(name.as_ref(), expected_check_label);
+                    assert_eq!(name.as_ref(), I18n::new(lang).menu_check_for_updates());
+                    assert!(action.partial_eq(&CheckForUpdates));
+                }
+                _ => panic!("item 0 must be CheckForUpdates action for {lang:?}"),
+            }
+            assert!(
+                matches!(menus[0].items[1], gpui_kit::MenuItem::Separator),
+                "item 1 must be Separator for {lang:?}"
+            );
+            match &menus[0].items[2] {
+                gpui_kit::MenuItem::Action { name, action, .. } => {
+                    assert_eq!(name.as_ref(), "Quit Rustduck");
+                    assert!(action.partial_eq(&QuitApp));
+                }
+                _ => panic!("item 2 must be QuitApp action for {lang:?}"),
+            }
+        }
     }
 
     #[tokio::test]
