@@ -1258,6 +1258,37 @@ pub async fn execute_batch_delete_targets(
     }
 }
 
+pub fn select_active_pane_activity(
+    listing_elapsed_secs: Option<u64>,
+    deleting: Option<(usize, usize, u64, u64)>,
+    t: I18n,
+) -> Option<PaneActivityView> {
+    if let Some((total_targets, completed_targets, deleted_items, elapsed_secs)) = deleting {
+        return Some(PaneActivityView {
+            kind: PaneActivityKind::Deleting,
+            label: format_pane_delete_label(
+                total_targets,
+                completed_targets,
+                deleted_items,
+                elapsed_secs,
+                t,
+            ),
+            cancel_tooltip: t.cancel_delete_tooltip().to_string(),
+        });
+    }
+    listing_elapsed_secs.map(|secs| PaneActivityView {
+        kind: PaneActivityKind::Listing,
+        label: format_pane_listing_label(secs, t),
+        cancel_tooltip: t.cancel_listing_tooltip().to_string(),
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+struct PaneListRefreshOptions {
+    preserve_status: bool,
+    fallback_origin_path: Option<String>,
+}
+
 pub struct TabSession {
     pub id: Uuid,
     pub title: String,
@@ -1310,6 +1341,9 @@ pub struct TabSession {
     pub local_listing: Option<PaneListing>,
     pub remote_listing: Option<PaneListing>,
     listing_generation: u64,
+    pub local_delete: Option<PaneDeleteOp>,
+    pub remote_delete: Option<PaneDeleteOp>,
+    delete_generation: u64,
 }
 
 impl TabSession {
@@ -1340,6 +1374,53 @@ impl TabSession {
         } else {
             false
         }
+    }
+
+    pub fn delete_op(&self, is_local: bool) -> Option<&PaneDeleteOp> {
+        if is_local {
+            self.local_delete.as_ref()
+        } else {
+            self.remote_delete.as_ref()
+        }
+    }
+
+    fn delete_slot(&mut self, is_local: bool) -> &mut Option<PaneDeleteOp> {
+        if is_local {
+            &mut self.local_delete
+        } else {
+            &mut self.remote_delete
+        }
+    }
+
+    fn finish_delete(&mut self, is_local: bool, generation: u64) -> bool {
+        let slot = self.delete_slot(is_local);
+        if slot.as_ref().is_some_and(|d| d.generation == generation) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn active_pane_activity(&self, is_local: bool, t: I18n) -> Option<PaneActivityView> {
+        let listing_secs = self
+            .listing(is_local)
+            .filter(|l| l.revealed)
+            .map(|l| l.elapsed_secs());
+        let deleting = self.delete_op(is_local).filter(|d| d.revealed).map(|d| {
+            (
+                d.progress.total_targets,
+                d.progress.completed_targets.load(Ordering::Relaxed),
+                d.progress.deleted_items.load(Ordering::Relaxed),
+                d.elapsed_secs(),
+            )
+        });
+        select_active_pane_activity(listing_secs, deleting, t)
+    }
+
+    pub fn has_cancellable_pending_op(&self, is_local: bool) -> bool {
+        self.delete_op(is_local).is_some()
+            || self.listing(is_local).is_some_and(|l| l.revealed)
     }
 
     pub fn is_connecting(&self) -> bool {
@@ -1400,6 +1481,9 @@ impl TabSession {
             local_listing: None,
             remote_listing: None,
             listing_generation: 0,
+            local_delete: None,
+            remote_delete: None,
+            delete_generation: 0,
             local_path: initial_local,
             remote_path: "/".to_string(),
             local_entries: Vec::new(),
@@ -1937,6 +2021,10 @@ impl RustduckWorkspace {
         self.transfer_manager.shutdown();
         for tab in &mut self.tabs {
             let _ = tab.connect_tracker.cancel_current();
+            tab.local_delete = None;
+            tab.remote_delete = None;
+            tab.local_listing = None;
+            tab.remote_listing = None;
             tab.remote_backend = None;
             tab.connected_protocol = None;
             tab.is_connected = false;
@@ -2595,6 +2683,10 @@ impl RustduckWorkspace {
     pub fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(idx) {
             let _ = tab.connect_tracker.cancel_current();
+            tab.local_delete = None;
+            tab.remote_delete = None;
+            tab.local_listing = None;
+            tab.remote_listing = None;
         }
         if self.tabs.len() <= 1 {
             let initial_local = self.preferences_store.resolve_effective_local_dir();
@@ -2637,6 +2729,7 @@ impl RustduckWorkspace {
     ) {
         let t = i18n();
         let _ = self.tabs[tab_idx].connect_tracker.cancel_current();
+        self.tabs[tab_idx].remote_delete = None;
         let protocol = self.tabs[tab_idx].form.protocol;
         let search_input = self.tabs[tab_idx].form.bookmark_search_input.clone();
         let blank = FormFieldValues::blank_for_protocol(protocol);
@@ -2847,6 +2940,7 @@ impl RustduckWorkspace {
     ) {
         let t = i18n();
         let _ = self.tabs[tab_idx].connect_tracker.cancel_current();
+        self.tabs[tab_idx].remote_delete = None;
         let secret = self
             .bookmark_store
             .get_secret(bm.id)
@@ -2889,6 +2983,7 @@ impl RustduckWorkspace {
     ) {
         let t = i18n();
         let _ = self.tabs[tab_idx].connect_tracker.cancel_current();
+        self.tabs[tab_idx].remote_delete = None;
         let (_title, config, secret) = self.read_form_config(tab_idx, cx);
         let backend = match create_backend(&config, &secret) {
             Ok(b) => b,
@@ -2953,6 +3048,7 @@ impl RustduckWorkspace {
     pub fn connect_tab(&mut self, tab_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         let t = i18n();
         let _ = self.tabs[tab_idx].connect_tracker.cancel_current();
+        self.tabs[tab_idx].remote_delete = None;
         let (title, config, secret) = self.read_form_config(tab_idx, cx);
         let protocol_kind = config.kind();
         let backend = match create_backend(&config, &secret) {
@@ -3011,6 +3107,7 @@ impl RustduckWorkspace {
                                 tab.connected_protocol = Some(protocol_kind);
                                 tab.remote_backend = Some(backend);
                                 tab.remote_listing = None;
+                                tab.remote_delete = None;
                                 tab.remote_shown_path = initial_path.clone();
                                 tab.remote_path = initial_path;
                                 tab.remote_entries = entries;
@@ -3048,6 +3145,7 @@ impl RustduckWorkspace {
         }
         let t = i18n();
         let _ = self.tabs[tab_idx].connect_tracker.cancel_current();
+        self.tabs[tab_idx].remote_delete = None;
         let (_title, config, mut secret) = self.read_form_config(tab_idx, cx);
         let protocol_kind = config.kind();
         if let Some(live_sec) = self.tabs[tab_idx]
@@ -3179,6 +3277,7 @@ impl RustduckWorkspace {
         tab.remote_backend = None;
         tab.connected_protocol = None;
         tab.remote_listing = None;
+        tab.remote_delete = None;
         tab.remote_entries.clear();
         sync_pane_selection(
             &mut tab.selected_remote_paths,
@@ -3339,6 +3438,11 @@ impl RustduckWorkspace {
         if matches!(entry.kind, FileKind::Bucket) {
             return;
         }
+        if self.tabs[tab_idx].delete_op(is_local).is_some() {
+            self.tabs[tab_idx].status_message = Some(i18n().msg_delete_already_in_progress());
+            cx.notify();
+            return;
+        }
         self.native_file_list_host.hide_all();
         let tab = &mut self.tabs[tab_idx];
         let action = PaneInlineAction::ConfirmDelete {
@@ -3370,6 +3474,11 @@ impl RustduckWorkspace {
         is_local: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.tabs[tab_idx].delete_op(is_local).is_some() {
+            self.tabs[tab_idx].status_message = Some(i18n().msg_delete_already_in_progress());
+            cx.notify();
+            return;
+        }
         let deletable: Vec<FileEntry> = self
             .selected_entries(tab_idx, is_local)
             .into_iter()
@@ -3615,7 +3724,166 @@ impl RustduckWorkspace {
         cx.notify();
     }
 
+    /// Registers a new in-flight deletion for one pane and schedules its
+    /// delayed reveal + periodic progress tick.
+    fn install_pane_delete(
+        &mut self,
+        tab_idx: usize,
+        is_local: bool,
+        origin_path: String,
+        dir_targets: Vec<String>,
+        total_targets: usize,
+        cx: &mut Context<Self>,
+    ) -> (u64, Arc<PaneDeleteProgress>, CancellationToken) {
+        let tab = &mut self.tabs[tab_idx];
+        tab.delete_generation = tab.delete_generation.wrapping_add(1);
+        if tab.delete_generation == 0 {
+            tab.delete_generation = 1;
+        }
+        let generation = tab.delete_generation;
+        let tab_id = tab.id;
+        let progress = Arc::new(PaneDeleteProgress::new(total_targets));
+        let cancel = CancellationToken::new();
+
+        *tab.delete_slot(is_local) = Some(PaneDeleteOp {
+            generation,
+            origin_path,
+            dir_targets,
+            started_at: std::time::Instant::now(),
+            revealed: false,
+            progress: Arc::clone(&progress),
+            cancel: cancel.clone(),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let mut delay = PANE_LISTING_REVEAL_DELAY;
+            loop {
+                cx.background_executor().timer(delay).await;
+                let still_deleting = this
+                    .update(cx, |ws, cx| {
+                        let Some(op) = ws
+                            .tabs
+                            .iter_mut()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|t| t.delete_slot(is_local).as_mut())
+                            .filter(|d| d.generation == generation)
+                        else {
+                            return false;
+                        };
+                        op.revealed = true;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !still_deleting {
+                    break;
+                }
+                delay = PANE_DELETE_TICK_INTERVAL;
+            }
+        })
+        .detach();
+
+        (generation, progress, cancel)
+    }
+
+    /// Cancels an active pane deletion immediately, reports items removed so far,
+    /// and silently refreshes the pane if it still views the affected directory.
+    pub fn cancel_pane_delete(
+        &mut self,
+        tab_idx: usize,
+        is_local: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let Some(op) = tab.delete_slot(is_local).take() else {
+            return;
+        };
+        let deleted = op.progress.deleted_items.load(Ordering::Relaxed);
+        op.progress
+            .cancelled_snapshot
+            .store(deleted, Ordering::Relaxed);
+        let origin_path = op.origin_path.clone();
+        let dir_targets = op.dir_targets.clone();
+        // Dropping `op` triggers `CancellationToken::cancel()`.
+        drop(op);
+
+        tab.status_message = Some(i18n().msg_delete_cancelled(deleted));
+        self.trigger_post_delete_refresh(tab_idx, is_local, &origin_path, &dir_targets, cx);
+        cx.notify();
+    }
+
+    /// Cancels the highest-priority pending operation in the pane: deletion first,
+    /// otherwise directory listing.
+    pub fn cancel_pane_pending_op(
+        &mut self,
+        tab_idx: usize,
+        is_local: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        if tab.delete_op(is_local).is_some() {
+            self.cancel_pane_delete(tab_idx, is_local, cx);
+        } else if tab.listing(is_local).is_some() {
+            self.cancel_pane_listing(tab_idx, is_local, window, cx);
+        }
+    }
+
+    fn trigger_post_delete_refresh(
+        &mut self,
+        tab_idx: usize,
+        is_local: bool,
+        origin_path: &str,
+        dir_targets: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let current_path = if is_local {
+            tab.local_path.as_str()
+        } else {
+            tab.remote_path.as_str()
+        };
+        let opts = match resolve_post_delete_refresh_plan(
+            current_path,
+            origin_path,
+            dir_targets,
+            is_local,
+        ) {
+            PostDeleteRefreshPlan::Skip => return,
+            PostDeleteRefreshPlan::RefreshCurrent => PaneListRefreshOptions {
+                preserve_status: true,
+                fallback_origin_path: None,
+            },
+            PostDeleteRefreshPlan::RefreshCurrentWithFallback(fallback) => {
+                PaneListRefreshOptions {
+                    preserve_status: true,
+                    fallback_origin_path: Some(fallback),
+                }
+            }
+        };
+        if is_local {
+            self.spawn_local_list_with_options(tab_idx, opts, cx);
+        } else {
+            self.spawn_remote_list_with_options(tab_idx, opts, cx);
+        }
+    }
+
     fn spawn_local_list(&mut self, tab_idx: usize, cx: &mut Context<Self>) {
+        self.spawn_local_list_with_options(tab_idx, PaneListRefreshOptions::default(), cx);
+    }
+
+    fn spawn_local_list_with_options(
+        &mut self,
+        tab_idx: usize,
+        opts: PaneListRefreshOptions,
+        cx: &mut Context<Self>,
+    ) {
         if tab_idx >= self.tabs.len() {
             return;
         }
@@ -3624,6 +3892,8 @@ impl RustduckWorkspace {
         let tab_id = self.tabs[tab_idx].id;
         let (tx, rx) = futures::channel::oneshot::channel();
         let task_path = path.clone();
+        let fallback_origin = opts.fallback_origin_path.clone();
+        let preserve_status = opts.preserve_status;
         let join_handle = tokio_runtime().spawn(async move {
             let path = task_path;
             match backend.list_dir(&path).await {
@@ -3631,6 +3901,13 @@ impl RustduckWorkspace {
                     let _ = tx.send(Ok((entries, None)));
                 }
                 Err(primary_err) => {
+                    if let Some(origin) = fallback_origin
+                        && origin != path
+                        && let Ok(origin_entries) = backend.list_dir(&origin).await
+                    {
+                        let _ = tx.send(Ok((origin_entries, Some(origin))));
+                        return;
+                    }
                     let fallback = LocalFileSystem::initial_local_dir();
                     if path != fallback {
                         if let Ok(fallback_entries) = backend.list_dir(&fallback).await {
@@ -3657,9 +3934,13 @@ impl RustduckWorkspace {
                                 if let Some(fallback_dir) = fallback_opt {
                                     tab.local_path = fallback_dir.clone();
                                     tab.local_shown_path = fallback_dir.clone();
-                                    tab.status_message =
-                                        Some(i18n().msg_local_dir_fallback(&fallback_dir));
-                                    let _ = ws.preferences_store.set_last_local_dir(fallback_dir);
+                                    if !preserve_status {
+                                        tab.status_message =
+                                            Some(i18n().msg_local_dir_fallback(&fallback_dir));
+                                    }
+                                    if !matches!(fallback_dir.as_str(), "" | "/" | "\\") {
+                                        let _ = ws.preferences_store.set_last_local_dir(fallback_dir);
+                                    }
                                 } else {
                                     tab.local_shown_path = path;
                                 }
@@ -3672,7 +3953,9 @@ impl RustduckWorkspace {
                                 tab.rebuild_visible_cache(true, cx);
                             }
                             Err(e) => {
-                                tab.status_message = Some(format!("{e}"));
+                                if !preserve_status {
+                                    tab.status_message = Some(format!("{e}"));
+                                }
                             }
                         }
                     }
@@ -3684,6 +3967,15 @@ impl RustduckWorkspace {
     }
 
     fn spawn_remote_list(&mut self, tab_idx: usize, cx: &mut Context<Self>) {
+        self.spawn_remote_list_with_options(tab_idx, PaneListRefreshOptions::default(), cx);
+    }
+
+    fn spawn_remote_list_with_options(
+        &mut self,
+        tab_idx: usize,
+        opts: PaneListRefreshOptions,
+        cx: &mut Context<Self>,
+    ) {
         if tab_idx >= self.tabs.len() {
             return;
         }
@@ -3694,9 +3986,24 @@ impl RustduckWorkspace {
         let tab_id = self.tabs[tab_idx].id;
         let (tx, rx) = futures::channel::oneshot::channel();
         let task_path = path.clone();
+        let fallback_origin = opts.fallback_origin_path.clone();
+        let preserve_status = opts.preserve_status;
         let join_handle = tokio_runtime().spawn(async move {
-            let res = backend.list_dir(&task_path).await;
-            let _ = tx.send(res);
+            match backend.list_dir(&task_path).await {
+                Ok(entries) => {
+                    let _ = tx.send(Ok((entries, None)));
+                }
+                Err(primary_err) => {
+                    if let Some(origin) = fallback_origin
+                        && origin != task_path
+                        && let Ok(origin_entries) = backend.list_dir(&origin).await
+                    {
+                        let _ = tx.send(Ok((origin_entries, Some(origin))));
+                        return;
+                    }
+                    let _ = tx.send(Err(primary_err));
+                }
+            }
         });
         let generation =
             self.install_pane_listing(tab_idx, false, path.clone(), join_handle.abort_handle(), cx);
@@ -3710,9 +4017,14 @@ impl RustduckWorkspace {
                             return;
                         }
                         match res {
-                            Ok(entries) => {
+                            Ok((entries, fallback_opt)) => {
+                                if let Some(fallback_dir) = fallback_opt {
+                                    tab.remote_path = fallback_dir.clone();
+                                    tab.remote_shown_path = fallback_dir;
+                                } else {
+                                    tab.remote_shown_path = path;
+                                }
                                 tab.remote_entries = entries;
-                                tab.remote_shown_path = path;
                                 tab.remote_error_banner = None;
                                 prune_selection_against_entries(
                                     &mut tab.selected_remote_paths,
@@ -3720,12 +4032,16 @@ impl RustduckWorkspace {
                                     &tab.remote_entries,
                                 );
                                 tab.rebuild_visible_cache(false, cx);
-                                tab.status_message = Some(t.msg_remote_dir_synced());
+                                if !preserve_status {
+                                    tab.status_message = Some(t.msg_remote_dir_synced());
+                                }
                             }
                             Err(e) => {
                                 let clean = format_single_line_status(&format!("{e}"));
                                 tab.remote_error_banner = Some(clean.clone());
-                                tab.status_message = Some(t.msg_remote_conn_lost(&clean));
+                                if !preserve_status {
+                                    tab.status_message = Some(t.msg_remote_conn_lost(&clean));
+                                }
                             }
                         }
                     }
@@ -4033,6 +4349,11 @@ impl RustduckWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tabs[tab_idx].delete_op(is_local).is_some() {
+            self.tabs[tab_idx].status_message = Some(i18n().msg_delete_already_in_progress());
+            cx.notify();
+            return;
+        }
         let targets: Vec<(String, bool)> = entries
             .into_iter()
             .filter(|e| !matches!(e.kind, FileKind::Bucket))
@@ -4051,36 +4372,83 @@ impl RustduckWorkspace {
             remote
         };
 
+        let origin_path = if is_local {
+            self.tabs[tab_idx].local_path.clone()
+        } else {
+            self.tabs[tab_idx].remote_path.clone()
+        };
+        let dir_targets: Vec<String> = targets
+            .iter()
+            .filter(|(_, is_dir)| *is_dir)
+            .map(|(p, _)| p.clone())
+            .collect();
+        let target_count = targets.len();
+
+        self.set_selected_paths(tab_idx, is_local, Vec::new(), cx);
+        let (generation, progress, cancel) = self.install_pane_delete(
+            tab_idx,
+            is_local,
+            origin_path.clone(),
+            dir_targets.clone(),
+            target_count,
+            cx,
+        );
+        self.tabs[tab_idx].status_message = Some(i18n().msg_deleting_items(target_count));
+        cx.notify();
+
         let tab_id = self.tabs[tab_idx].id;
+        let progress_for_task = Arc::clone(&progress);
         let (tx, rx) = futures::channel::oneshot::channel();
         tokio_runtime().spawn(async move {
-            let mut first_err: Option<anyhow::Error> = None;
-            for (target_path, is_dir) in targets {
-                if let Err(e) = backend.remove(&target_path, is_dir).await {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-            let _ = tx.send(first_err);
+            let outcome =
+                execute_batch_delete_targets(backend, targets, progress_for_task, cancel).await;
+            let _ = tx.send(outcome);
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(first_err) = rx.await {
+            if let Ok(outcome) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
-                    if let Some(idx) = ws.tabs.iter().position(|t| t.id == tab_id) {
-                        if let Some(e) = first_err {
-                            let clean = format_single_line_status(&format!("{e}"));
-                            if !is_local {
-                                ws.tabs[idx].remote_error_banner = Some(clean.clone());
-                            }
-                            ws.tabs[idx].status_message = Some(clean);
-                        }
-                        ws.set_selected_paths(idx, is_local, Vec::new(), cx);
-                        if is_local {
-                            ws.spawn_local_list(idx, cx);
+                    let t = i18n();
+                    if let Some(idx) = ws.tabs.iter().position(|tab| tab.id == tab_id) {
+                        if ws.tabs[idx].finish_delete(is_local, generation) {
+                            ws.tabs[idx].status_message = Some(if let Some(err) = outcome.first_err
+                            {
+                                let clean = format_single_line_status(&err);
+                                t.msg_delete_failed(outcome.deleted_items, &clean)
+                            } else if outcome.cancelled {
+                                t.msg_delete_cancelled(outcome.deleted_items)
+                            } else {
+                                t.msg_delete_completed(outcome.deleted_items)
+                            });
+                            ws.trigger_post_delete_refresh(
+                                idx,
+                                is_local,
+                                &origin_path,
+                                &dir_targets,
+                                cx,
+                            );
                         } else {
-                            ws.spawn_remote_list(idx, cx);
+                            let cancelled_snap =
+                                progress.cancelled_snapshot.load(Ordering::Relaxed);
+                            if should_reconcile_trailing_cancelled_delete(
+                                cancelled_snap,
+                                outcome.deleted_items,
+                            ) {
+                                let prev_cancel_msg = t.msg_delete_cancelled(cancelled_snap);
+                                if ws.tabs[idx].status_message.as_deref()
+                                    == Some(prev_cancel_msg.as_str())
+                                {
+                                    ws.tabs[idx].status_message =
+                                        Some(t.msg_delete_cancelled(outcome.deleted_items));
+                                }
+                                ws.trigger_post_delete_refresh(
+                                    idx,
+                                    is_local,
+                                    &origin_path,
+                                    &dir_targets,
+                                    cx,
+                                );
+                            }
                         }
                     }
                     cx.notify();
@@ -4267,7 +4635,7 @@ impl RustduckWorkspace {
                     self.navigate_up(tab_idx, is_local, window, cx);
                 }
                 NativePaneEvent::CancelPending { is_local } => {
-                    self.cancel_pane_listing(tab_idx, is_local, window, cx);
+                    self.cancel_pane_pending_op(tab_idx, is_local, window, cx);
                 }
                 NativePaneEvent::SortChanged {
                     is_local: _,
@@ -4829,13 +5197,13 @@ impl Render for RustduckWorkspace {
                     };
                     let panes: Vec<bool> = [false, true]
                         .into_iter()
-                        .filter(|&is_local| tab.listing(is_local).is_some_and(|l| l.revealed))
+                        .filter(|&is_local| tab.has_cancellable_pending_op(is_local))
                         .collect();
                     if panes.is_empty() {
                         return;
                     }
                     for is_local in panes {
-                        ws.cancel_pane_listing(active_idx, is_local, window, cx);
+                        ws.cancel_pane_pending_op(active_idx, is_local, window, cx);
                     }
                     cx.stop_propagation();
                 }))
@@ -6317,6 +6685,104 @@ mod tests {
         assert_eq!(
             *called_b.lock().unwrap(),
             vec!["/a".to_string(), "/b".to_string(), "/c".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_select_active_pane_activity_prioritizes_deleting_over_listing() {
+        let zh = I18n::new(AppLanguage::ZhCn);
+        let en = I18n::new(AppLanguage::EnUs);
+
+        // Both revealed -> Deleting wins over Listing
+        let both = select_active_pane_activity(Some(5), Some((3, 1, 24, 9)), zh)
+            .expect("expected active activity");
+        assert_eq!(both.kind, PaneActivityKind::Deleting);
+        assert_eq!(both.label, "正在删除 (2/3 · 已删 24 项) · 9s");
+        assert_eq!(both.cancel_tooltip, zh.cancel_delete_tooltip());
+
+        // Only Listing revealed -> Listing shown
+        let listing_only =
+            select_active_pane_activity(Some(2), None, en).expect("expected listing activity");
+        assert_eq!(listing_only.kind, PaneActivityKind::Listing);
+        assert_eq!(listing_only.label, "Loading… 2s");
+        assert_eq!(listing_only.cancel_tooltip, en.cancel_listing_tooltip());
+
+        // Neither revealed -> None
+        assert_eq!(select_active_pane_activity(None, None, zh), None);
+    }
+
+    #[test]
+    fn test_workspace_delete_wiring_covers_escape_cancel_reentrancy_and_lifecycle_cleanup() {
+        let prod_src = include_str!("workspace.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source before #[cfg(test)]");
+
+        // Native Esc event routes through cancel_pane_pending_op
+        let native_ev_src = prod_src
+            .split("NativePaneEvent::CancelPending")
+            .nth(1)
+            .and_then(|s| s.split("NativePaneEvent::SortChanged").next())
+            .expect("CancelPending arm");
+        assert!(
+            native_ev_src.contains("cancel_pane_pending_op"),
+            "CancelPending must dispatch cancel_pane_pending_op"
+        );
+
+        // GPUI Escape handler keeps can_cancel_pane_listing_on_escape and cancels pending op
+        let render_src = prod_src
+            .split("impl Render for RustduckWorkspace")
+            .nth(1)
+            .expect("Render impl");
+        assert!(
+            render_src.contains("has_cancellable_pending_op")
+                && render_src.contains("cancel_pane_pending_op"),
+            "RustduckWorkspace::render Esc handler must check has_cancellable_pending_op and call cancel_pane_pending_op"
+        );
+
+        // Lifecycle cleanup clears delete ops on connect, disconnect, reconnect, close_tab, release_all_resources
+        for (fn_sig, next_sig, required_field) in [
+            ("pub fn connect_tab(", "pub fn reconnect_remote_session(", "remote_delete = None"),
+            ("pub fn reconnect_remote_session(", "pub fn dismiss_remote_error_banner(", "remote_delete = None"),
+            ("pub fn disconnect_tab(", "pub fn set_selected_paths(", "remote_delete = None"),
+            ("pub fn close_tab(", "pub fn cancel_tab_connect_op(", "remote_delete = None"),
+            ("pub fn release_all_resources(", "pub fn set_auto_check_updates(", "remote_delete = None"),
+        ] {
+            let body = prod_src
+                .split(fn_sig)
+                .nth(1)
+                .and_then(|s| s.split(next_sig).next())
+                .unwrap_or_else(|| panic!("missing function section {fn_sig}"));
+            assert!(
+                body.contains(required_field),
+                "{fn_sig} must clear `{required_field}`"
+            );
+        }
+
+        // Re-entrancy guard in open_delete_confirm, open_delete_selected_confirm, delete_entries
+        for (fn_sig, next_sig) in [
+            ("pub fn open_delete_confirm(", "pub fn open_delete_selected_confirm("),
+            ("pub fn open_delete_selected_confirm(", "pub fn cancel_inline_action("),
+            ("pub fn delete_entries(", "pub fn enqueue_file_transfer("),
+        ] {
+            let body = prod_src
+                .split(fn_sig)
+                .nth(1)
+                .and_then(|s| s.split(next_sig).next())
+                .unwrap_or_else(|| panic!("missing function section {fn_sig}"));
+            assert!(
+                body.contains("msg_delete_already_in_progress"),
+                "{fn_sig} must guard against concurrent delete on the same pane"
+            );
+        }
+
+        // dual_pane_view reuses PaneActivityKind::Deleting with accent_red() and cancel_pane_delete
+        let dual_pane_src = include_str!("dual_pane_view.rs");
+        assert!(
+            dual_pane_src.contains("PaneActivityKind::Deleting")
+                && dual_pane_src.contains("accent_red()")
+                && dual_pane_src.contains("cancel_pane_delete"),
+            "dual_pane_view.rs must render PaneActivityKind::Deleting with accent_red() and cancel_pane_delete"
         );
     }
 }

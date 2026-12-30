@@ -9,7 +9,8 @@ use crate::ui::native_file_list::{
 };
 use crate::ui::{
     accent_blue, accent_red, bg_canvas, bg_elevated, bg_panel, border_subtle, is_dark_theme,
-    protocol_icon_element, text_muted, text_primary, workspace::RustduckWorkspace,
+    protocol_icon_element, text_muted, text_primary,
+    workspace::{PaneActivityKind, PaneActivityView, RustduckWorkspace},
     PROTOCOL_ICON_XS,
 };
 use gpui_kit::assets::IconName;
@@ -18,7 +19,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, Sizable as _};
 use gpui_kit::{
     div, prelude::*, px, relative, AnyElement, App, Bounds, Context, Element, ElementId, Entity,
     GlobalElementId, InspectorElementId, LayoutId, Pixels, Style, Window,
@@ -106,11 +107,10 @@ fn render_single_pane(
     let selected_entries = ws.selected_entries(tab_idx, is_local);
     let breadcrumbs = split_breadcrumb_segments(current_path, is_local);
     let has_parent = parent_local_or_remote(current_path, is_local).is_some();
-    // Elapsed seconds of a listing that has outlived the reveal delay.
-    let listing_secs = tab
-        .listing(is_local)
-        .filter(|l| l.revealed)
-        .map(|l| l.elapsed_secs());
+    let activity = tab.active_pane_activity(is_local, i18n());
+    let is_listing = tab.listing(is_local).is_some_and(|l| l.revealed);
+    let is_delete_active = tab.delete_op(is_local).is_some();
+    let is_delete_revealed = tab.delete_op(is_local).is_some_and(|d| d.revealed);
 
     let action_header = render_pane_action_header(
         tab_idx,
@@ -120,7 +120,9 @@ fn render_single_pane(
         tab.show_hidden,
         filter_input,
         &selected_entries,
-        listing_secs.is_some(),
+        is_listing,
+        is_delete_active,
+        is_delete_revealed,
         cx,
     );
     let breadcrumb_bar = render_pane_breadcrumb_bar(
@@ -129,7 +131,7 @@ fn render_single_pane(
         is_editing_path,
         path_input,
         breadcrumbs,
-        listing_secs,
+        activity,
         cx,
     );
     let reconnect_banner = if !is_local
@@ -272,6 +274,8 @@ fn render_pane_action_header(
     filter_input: &Entity<InputState>,
     selected_entries: &[FileEntry],
     is_listing: bool,
+    is_delete_active: bool,
+    is_delete_revealed: bool,
     cx: &mut Context<RustduckWorkspace>,
 ) -> AnyElement {
     let t = i18n();
@@ -431,14 +435,20 @@ fn render_pane_action_header(
                             })),
                     )
                 })
-                .when(can_delete, |bar| {
+                .when(can_delete || is_delete_active, |bar| {
                     bar.child(
                         Button::new((side_prefix, 6usize))
                             .xsmall()
                             .danger()
                             .compact()
                             .icon(IconName::Trash)
-                            .tooltip(t.delete_selected_tooltip())
+                            .loading(is_delete_revealed)
+                            .disabled(is_delete_active)
+                            .tooltip(if is_delete_active {
+                                t.deleting_in_progress_tooltip()
+                            } else {
+                                t.delete_selected_tooltip()
+                            })
                             .on_click(cx.listener(move |this, _ev, _win, cx| {
                                 this.open_delete_selected_confirm(tab_idx, is_local, cx);
                             })),
@@ -476,7 +486,7 @@ fn render_pane_breadcrumb_bar(
     is_editing_path: bool,
     path_input: &Entity<InputState>,
     breadcrumbs: Vec<(String, String)>,
-    listing_secs: Option<u64>,
+    activity: Option<PaneActivityView>,
     cx: &mut Context<RustduckWorkspace>,
 ) -> AnyElement {
     let t = i18n();
@@ -569,23 +579,31 @@ fn render_pane_breadcrumb_bar(
             .into_any_element()
     };
 
-    let listing_status = listing_secs.map(|secs| {
-        let label = if secs >= 1 {
-            format!("{} {secs}s", t.listing_in_progress())
-        } else {
-            t.listing_in_progress().to_string()
+    let activity_accent = activity.as_ref().map(|a| match a.kind {
+        PaneActivityKind::Listing => accent_blue(),
+        PaneActivityKind::Deleting => accent_red(),
+    });
+    let activity_status = activity.map(|act| {
+        let kind = act.kind;
+        let accent = match kind {
+            PaneActivityKind::Listing => accent_blue(),
+            PaneActivityKind::Deleting => accent_red(),
+        };
+        let label_color = match kind {
+            PaneActivityKind::Listing => text_muted(),
+            PaneActivityKind::Deleting => accent_red(),
         };
         h_flex()
             .flex_shrink_0()
             .gap_1p5()
             .items_center()
-            .child(Spinner::new().xsmall().color(accent_blue()))
+            .child(Spinner::new().xsmall().color(accent))
             .child(
                 div()
                     .text_xs()
-                    .text_color(text_muted())
+                    .text_color(label_color)
                     .whitespace_nowrap()
-                    .child(label),
+                    .child(act.label),
             )
             .child(
                 Button::new((side_prefix, 13usize))
@@ -594,13 +612,18 @@ fn render_pane_breadcrumb_bar(
                     .compact()
                     .icon(IconName::X)
                     .label(t.cancel_btn())
-                    .tooltip(t.cancel_listing_tooltip())
-                    .on_click(cx.listener(move |this, _ev, window, cx| {
-                        this.cancel_pane_listing(tab_idx, is_local, window, cx);
+                    .tooltip(act.cancel_tooltip)
+                    .on_click(cx.listener(move |this, _ev, window, cx| match kind {
+                        PaneActivityKind::Deleting => {
+                            this.cancel_pane_delete(tab_idx, is_local, cx);
+                        }
+                        PaneActivityKind::Listing => {
+                            this.cancel_pane_listing(tab_idx, is_local, window, cx);
+                        }
                     })),
             )
     });
-    let is_listing = listing_status.is_some();
+    let is_busy = activity_status.is_some();
 
     h_flex()
         .relative()
@@ -614,26 +637,26 @@ fn render_pane_breadcrumb_bar(
         .justify_between()
         .items_center()
         .child(content)
-        .when_some(listing_status, |bar, status| bar.child(status))
+        .when_some(activity_status, |bar, status| bar.child(status))
         // Indeterminate sweep riding on the bar's bottom edge.
-        .when(is_listing, |bar| {
+        .when_some(activity_accent, |bar, accent| {
             bar.child(
                 div().absolute().left_0().right_0().bottom_0().child(
                     Progress::new((
                         if is_local {
-                            "pane-listing-local"
+                            "pane-activity-local"
                         } else {
-                            "pane-listing-remote"
+                            "pane-activity-remote"
                         },
                         tab_idx,
                     ))
                     .loading(true)
                     .with_size(px(2.0))
-                    .color(accent_blue()),
+                    .color(accent),
                 ),
             )
         })
-        .when(!is_editing_path && !is_listing, |bar| {
+        .when(!is_editing_path && !is_busy, |bar| {
             bar.child(
                 Button::new((side_prefix, 12usize))
                     .xsmall()
