@@ -2115,12 +2115,14 @@ impl RustduckWorkspace {
     }
 
     pub fn open_update_modal(&mut self, cx: &mut Context<Self>) {
+        self.native_file_list_host.hide_all();
         self.settings_open = false;
         self.update_modal_open = true;
         cx.notify();
     }
 
     pub fn open_update_modal_and_check(&mut self, cx: &mut Context<Self>) {
+        self.native_file_list_host.hide_all();
         self.settings_open = false;
         self.update_modal_open = true;
         cx.notify();
@@ -6293,6 +6295,20 @@ mod tests {
             render_src.contains("can_cancel_pane_listing_on_escape")
                 && render_src.contains("let can_cancel_listing ="),
             "RustduckWorkspace::render must disable can_cancel_listing when self.update_modal_open is true"
+        );
+
+        // NativeFileListElement in dual_pane_view.rs runs during GPUI paint() AFTER render()'s
+        // hide_all(), so it MUST also hide native lists when ws.update_modal_open is true.
+        let dual_pane_src = include_str!("dual_pane_view.rs");
+        let table_src = dual_pane_src
+            .split("fn render_pane_file_table(")
+            .nth(1)
+            .and_then(|s| s.split("fn render_pane_footer(").next())
+            .expect("render_pane_file_table body in dual_pane_view.rs");
+        assert!(
+            table_src.contains("ws.update_modal_open")
+                && table_src.contains("should_hide_native_file_lists"),
+            "render_pane_file_table must use should_hide_native_file_lists(..., ws.update_modal_open) so NativeFileListElement::paint cannot re-show native OS lists over the update modal"
         );
 
         let apply_and_finish_src = prod_src

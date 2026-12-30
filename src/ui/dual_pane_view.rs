@@ -10,7 +10,9 @@ use crate::ui::native_file_list::{
 use crate::ui::{
     accent_blue, accent_red, bg_canvas, bg_elevated, bg_panel, border_subtle, is_dark_theme,
     protocol_icon_element, text_muted, text_primary,
-    workspace::{PaneActivityKind, PaneActivityView, RustduckWorkspace},
+    workspace::{
+        PaneActivityKind, PaneActivityView, RustduckWorkspace, should_hide_native_file_lists,
+    },
     PROTOCOL_ICON_XS,
 };
 use gpui_kit::assets::IconName;
@@ -843,7 +845,12 @@ fn render_pane_file_table(
             })
         },
         is_connected: tab.is_connected,
-        settings_open: ws.settings_open || tab.has_action_modal(),
+        settings_open: should_hide_native_file_lists(
+            tab.is_connected,
+            ws.settings_open,
+            tab.has_action_modal(),
+            ws.update_modal_open,
+        ),
         current_path,
         is_dark: is_dark_theme(),
         sort_col: tab.sort_column,
