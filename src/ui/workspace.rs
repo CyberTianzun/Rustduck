@@ -28,7 +28,9 @@ use crate::storage::onedrive::{
     authorize_onedrive_in_browser, has_default_onedrive_oauth_credentials,
     validate_onedrive_oauth_config,
 };
-use crate::storage::{RemoteUrlKind, StorageBackend, create_backend};
+use crate::storage::{
+    DeleteProgressCallback, RemoteUrlKind, StorageBackend, create_backend, is_operation_cancelled,
+};
 use crate::ui::action_modal::render_pane_action_modal;
 use crate::ui::dual_pane_view::render_dual_pane_view;
 use crate::ui::file_pane::{
@@ -61,6 +63,7 @@ use gpui_kit::{
 };
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -989,6 +992,269 @@ impl PaneListing {
 impl Drop for PaneListing {
     fn drop(&mut self) {
         self.abort_handle.abort();
+    }
+}
+
+/// UI refresh cadence for an active pane deletion once revealed.
+pub const PANE_DELETE_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Sentinel value for [`PaneDeleteProgress::cancelled_snapshot`] before user cancellation.
+pub const CANCELLED_SNAPSHOT_UNSET: u64 = u64::MAX;
+
+/// Lock-free progress counters shared between a background deletion task and the UI pane.
+pub struct PaneDeleteProgress {
+    pub total_targets: usize,
+    pub completed_targets: AtomicUsize,
+    pub deleted_items: AtomicU64,
+    /// Snapshot of `deleted_items` captured when the user explicitly cancels; [`CANCELLED_SNAPSHOT_UNSET`] otherwise.
+    pub cancelled_snapshot: AtomicU64,
+}
+
+impl PaneDeleteProgress {
+    pub fn new(total_targets: usize) -> Self {
+        Self {
+            total_targets,
+            completed_targets: AtomicUsize::new(0),
+            deleted_items: AtomicU64::new(0),
+            cancelled_snapshot: AtomicU64::new(CANCELLED_SNAPSHOT_UNSET),
+        }
+    }
+}
+
+/// An in-flight single/batch deletion operation for one pane.
+pub struct PaneDeleteOp {
+    pub generation: u64,
+    pub origin_path: String,
+    pub dir_targets: Vec<String>,
+    pub started_at: std::time::Instant,
+    pub revealed: bool,
+    pub progress: Arc<PaneDeleteProgress>,
+    cancel: CancellationToken,
+}
+
+impl PaneDeleteOp {
+    pub fn elapsed_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+}
+
+impl Drop for PaneDeleteOp {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneActivityKind {
+    Listing,
+    Deleting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneActivityView {
+    pub kind: PaneActivityKind,
+    pub label: String,
+    pub cancel_tooltip: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostDeleteRefreshPlan {
+    Skip,
+    RefreshCurrent,
+    RefreshCurrentWithFallback(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchDeleteOutcome {
+    pub cancelled: bool,
+    pub deleted_items: u64,
+    pub failed_targets: usize,
+    pub first_err: Option<String>,
+}
+
+pub fn format_pane_listing_label(elapsed_secs: u64, t: I18n) -> String {
+    if elapsed_secs >= 1 {
+        format!("{} {elapsed_secs}s", t.listing_in_progress())
+    } else {
+        t.listing_in_progress().to_string()
+    }
+}
+
+pub fn format_pane_delete_label(
+    total_targets: usize,
+    completed_targets: usize,
+    deleted_items: u64,
+    elapsed_secs: u64,
+    t: I18n,
+) -> String {
+    let base = if total_targets <= 1 {
+        if deleted_items > 0 {
+            format!(
+                "{} {}",
+                t.deleting_in_progress(),
+                t.deleted_count_fragment(deleted_items)
+            )
+        } else {
+            return if elapsed_secs >= 1 {
+                format!("{} {elapsed_secs}s", t.deleting_in_progress())
+            } else {
+                t.deleting_in_progress().to_string()
+            };
+        }
+    } else {
+        let prefix = t.deleting_in_progress().trim_end_matches('…');
+        let current = completed_targets.saturating_add(1).min(total_targets);
+        if deleted_items > completed_targets as u64 {
+            format!(
+                "{prefix} ({current}/{total_targets} · {})",
+                t.deleted_count_fragment(deleted_items)
+            )
+        } else {
+            format!("{prefix} ({current}/{total_targets})")
+        }
+    };
+
+    if elapsed_secs >= 1 {
+        format!("{base} · {elapsed_secs}s")
+    } else {
+        base
+    }
+}
+
+fn normalize_path_for_compare(path: &str, is_local: bool) -> String {
+    if !is_local {
+        return normalize_remote_path(path);
+    }
+    let replaced = path.trim().replace('\\', "/");
+    let mut collapsed = String::with_capacity(replaced.len());
+    let mut prev_slash = false;
+    for ch in replaced.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    #[cfg(windows)]
+    let mut normalized = collapsed.to_lowercase();
+    #[cfg(not(windows))]
+    let mut normalized = collapsed;
+
+    let is_windows_drive_root =
+        cfg!(windows) && normalized.len() == 3 && normalized.ends_with(":/");
+    if normalized.len() > 1 && !is_windows_drive_root {
+        while normalized.len() > 1 && normalized.ends_with('/') {
+            let still_drive_root =
+                cfg!(windows) && normalized.len() == 3 && normalized.ends_with(":/");
+            if still_drive_root {
+                break;
+            }
+            normalized.pop();
+        }
+    }
+    normalized
+}
+
+fn is_same_or_descendant_path(candidate: &str, ancestor: &str) -> bool {
+    if candidate == ancestor {
+        return true;
+    }
+    let ancestor_is_root =
+        ancestor == "/" || (cfg!(windows) && ancestor.len() == 3 && ancestor.ends_with(":/"));
+    if ancestor_is_root {
+        return candidate.starts_with(ancestor);
+    }
+    candidate.starts_with(ancestor) && candidate.as_bytes().get(ancestor.len()) == Some(&b'/')
+}
+
+pub fn resolve_post_delete_refresh_plan(
+    current_path: &str,
+    origin_path: &str,
+    dir_targets: &[String],
+    is_local: bool,
+) -> PostDeleteRefreshPlan {
+    let norm_cur = normalize_path_for_compare(current_path, is_local);
+    let norm_origin = normalize_path_for_compare(origin_path, is_local);
+    if norm_cur == norm_origin {
+        return PostDeleteRefreshPlan::RefreshCurrent;
+    }
+    for dir in dir_targets {
+        let norm_dir = normalize_path_for_compare(dir, is_local);
+        if is_same_or_descendant_path(&norm_cur, &norm_dir) {
+            return PostDeleteRefreshPlan::RefreshCurrentWithFallback(origin_path.to_string());
+        }
+    }
+    PostDeleteRefreshPlan::Skip
+}
+
+pub fn should_reconcile_trailing_cancelled_delete(
+    cancelled_snapshot: u64,
+    final_deleted: u64,
+) -> bool {
+    cancelled_snapshot != CANCELLED_SNAPSHOT_UNSET && final_deleted > cancelled_snapshot
+}
+
+pub async fn execute_batch_delete_targets(
+    backend: Arc<dyn StorageBackend>,
+    targets: Vec<(String, bool)>,
+    progress: Arc<PaneDeleteProgress>,
+    cancel: CancellationToken,
+) -> BatchDeleteOutcome {
+    let mut cancelled = false;
+    let mut failed_targets = 0usize;
+    let mut first_err: Option<String> = None;
+
+    let progress_cb_counter = Arc::clone(&progress);
+    let on_deleted: DeleteProgressCallback = Arc::new(move |delta| {
+        progress_cb_counter
+            .deleted_items
+            .fetch_add(delta, Ordering::Relaxed);
+    });
+
+    for (target_path, is_dir) in targets {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        match backend
+            .remove_with_progress(
+                &target_path,
+                is_dir,
+                Arc::clone(&on_deleted),
+                cancel.clone(),
+            )
+            .await
+        {
+            Ok(()) => {
+                progress.completed_targets.fetch_add(1, Ordering::Relaxed);
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+            }
+            Err(err) => {
+                if is_operation_cancelled(&err) || cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                failed_targets += 1;
+                progress.completed_targets.fetch_add(1, Ordering::Relaxed);
+                if first_err.is_none() {
+                    first_err = Some(format!("{err}"));
+                }
+            }
+        }
+    }
+
+    BatchDeleteOutcome {
+        cancelled,
+        deleted_items: progress.deleted_items.load(Ordering::Relaxed),
+        failed_targets,
+        first_err,
     }
 }
 
@@ -5739,6 +6005,318 @@ mod tests {
         assert!(
             confirm_src.contains("update_error_staged_missing()"),
             "confirm_restart_to_apply_update must use localized update_error_staged_missing()"
+        );
+    }
+
+    #[test]
+    fn test_format_pane_delete_label_single_and_batch_bilingual() {
+        let zh = I18n::new(AppLanguage::ZhCn);
+        let en = I18n::new(AppLanguage::EnUs);
+
+        // Single target
+        assert_eq!(format_pane_delete_label(1, 0, 0, 0, zh), "正在删除…");
+        assert_eq!(format_pane_delete_label(1, 0, 0, 0, en), "Deleting…");
+        assert_eq!(format_pane_delete_label(1, 0, 0, 3, zh), "正在删除… 3s");
+        assert_eq!(format_pane_delete_label(1, 0, 0, 3, en), "Deleting… 3s");
+        assert_eq!(
+            format_pane_delete_label(1, 0, 48, 0, zh),
+            "正在删除… 已删 48 项"
+        );
+        assert_eq!(
+            format_pane_delete_label(1, 0, 48, 0, en),
+            "Deleting… 48 deleted"
+        );
+        assert_eq!(
+            format_pane_delete_label(1, 0, 48, 12, zh),
+            "正在删除… 已删 48 项 · 12s"
+        );
+        assert_eq!(
+            format_pane_delete_label(1, 0, 48, 12, en),
+            "Deleting… 48 deleted · 12s"
+        );
+
+        // Multi-target flat vs recursive
+        assert_eq!(
+            format_pane_delete_label(5, 1, 1, 4, zh),
+            "正在删除 (2/5) · 4s"
+        );
+        assert_eq!(
+            format_pane_delete_label(5, 1, 1, 4, en),
+            "Deleting (2/5) · 4s"
+        );
+        assert_eq!(format_pane_delete_label(5, 1, 1, 0, zh), "正在删除 (2/5)");
+        assert_eq!(format_pane_delete_label(5, 1, 1, 0, en), "Deleting (2/5)");
+        assert_eq!(
+            format_pane_delete_label(5, 1, 48, 12, zh),
+            "正在删除 (2/5 · 已删 48 项) · 12s"
+        );
+        assert_eq!(
+            format_pane_delete_label(5, 1, 48, 12, en),
+            "Deleting (2/5 · 48 deleted) · 12s"
+        );
+
+        // Completed targets clamped to total_targets
+        assert_eq!(
+            format_pane_delete_label(3, 3, 10, 2, zh),
+            "正在删除 (3/3 · 已删 10 项) · 2s"
+        );
+        assert_eq!(
+            format_pane_delete_label(3, 3, 10, 2, en),
+            "Deleting (3/3 · 10 deleted) · 2s"
+        );
+
+        // Listing label helper parity
+        assert_eq!(format_pane_listing_label(0, zh), "加载中…");
+        assert_eq!(format_pane_listing_label(3, zh), "加载中… 3s");
+        assert_eq!(format_pane_listing_label(0, en), "Loading…");
+        assert_eq!(format_pane_listing_label(3, en), "Loading… 3s");
+    }
+
+    #[test]
+    fn test_resolve_post_delete_refresh_plan_exact_subpath_and_unrelated() {
+        let remote_dirs = vec!["/bucket/a/dir".to_string()];
+        assert_eq!(
+            resolve_post_delete_refresh_plan("/bucket/a", "/bucket/a", &remote_dirs, false),
+            PostDeleteRefreshPlan::RefreshCurrent
+        );
+        assert_eq!(
+            resolve_post_delete_refresh_plan("/bucket/a/dir/sub", "/bucket/a", &remote_dirs, false),
+            PostDeleteRefreshPlan::RefreshCurrentWithFallback("/bucket/a".to_string())
+        );
+        assert_eq!(
+            resolve_post_delete_refresh_plan("/bucket/a/dir", "/bucket/a", &remote_dirs, false),
+            PostDeleteRefreshPlan::RefreshCurrentWithFallback("/bucket/a".to_string())
+        );
+        // Prefix boundary trap: /bucket/a/dir-backup is NOT inside /bucket/a/dir
+        assert_eq!(
+            resolve_post_delete_refresh_plan(
+                "/bucket/a/dir-backup",
+                "/bucket/a",
+                &remote_dirs,
+                false
+            ),
+            PostDeleteRefreshPlan::Skip
+        );
+        assert_eq!(
+            resolve_post_delete_refresh_plan("/bucket/other", "/bucket/a", &remote_dirs, false),
+            PostDeleteRefreshPlan::Skip
+        );
+
+        // Local paths (case-insensitive & slash normalization on Windows)
+        let local_dirs = vec![r"C:\tmp\dir".to_string()];
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                resolve_post_delete_refresh_plan(r"C:\Tmp\Dir\Sub", r"c:/tmp", &local_dirs, true),
+                PostDeleteRefreshPlan::RefreshCurrentWithFallback(r"c:/tmp".to_string())
+            );
+            assert_eq!(
+                resolve_post_delete_refresh_plan(r"c:/TMP/", r"C:\tmp", &local_dirs, true),
+                PostDeleteRefreshPlan::RefreshCurrent
+            );
+            assert_eq!(
+                resolve_post_delete_refresh_plan(r"C:\Tmp\Dir2", r"C:\Tmp", &local_dirs, true),
+                PostDeleteRefreshPlan::Skip
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let posix_dirs = vec!["/tmp/dir".to_string()];
+            assert_eq!(
+                resolve_post_delete_refresh_plan("/tmp/dir/sub", "/tmp", &posix_dirs, true),
+                PostDeleteRefreshPlan::RefreshCurrentWithFallback("/tmp".to_string())
+            );
+            assert_eq!(
+                resolve_post_delete_refresh_plan("/tmp/dir2", "/tmp", &posix_dirs, true),
+                PostDeleteRefreshPlan::Skip
+            );
+        }
+    }
+
+    #[test]
+    fn test_pane_delete_op_drop_cancels_token() {
+        let cancel = CancellationToken::new();
+        let progress = Arc::new(PaneDeleteProgress::new(2));
+        let op = PaneDeleteOp {
+            generation: 1,
+            origin_path: "/docs".to_string(),
+            dir_targets: vec!["/docs/sub".to_string()],
+            started_at: std::time::Instant::now(),
+            revealed: false,
+            progress,
+            cancel: cancel.clone(),
+        };
+        assert!(!cancel.is_cancelled());
+        drop(op);
+        assert!(cancel.is_cancelled());
+    }
+
+    #[test]
+    fn test_should_reconcile_trailing_cancelled_delete() {
+        assert!(!should_reconcile_trailing_cancelled_delete(
+            CANCELLED_SNAPSHOT_UNSET,
+            5
+        ));
+        assert!(!should_reconcile_trailing_cancelled_delete(5, 5));
+        assert!(!should_reconcile_trailing_cancelled_delete(5, 4));
+        assert!(should_reconcile_trailing_cancelled_delete(5, 6));
+    }
+
+    #[tokio::test]
+    async fn test_execute_batch_delete_targets_cancel_stops_remaining_and_partial_error_continues() {
+        use crate::storage::{DeleteProgressCallback, OperationCancelledError, ProgressCallback};
+        use std::sync::Mutex;
+        use tokio::io::{AsyncRead, AsyncWrite};
+
+        enum MockStep {
+            OkCount(u64),
+            OkAndCancel(u64),
+            Fail(&'static str),
+        }
+
+        struct ScriptedDeleteBackend {
+            steps: Mutex<std::collections::HashMap<String, MockStep>>,
+            called: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageBackend for ScriptedDeleteBackend {
+            fn protocol_name(&self) -> &'static str {
+                "Scripted"
+            }
+            async fn connect_and_verify(&self) -> anyhow::Result<String> {
+                Ok("/".to_string())
+            }
+            async fn list_dir(&self, _path: &str) -> anyhow::Result<Vec<FileEntry>> {
+                Ok(Vec::new())
+            }
+            async fn create_dir(&self, _path: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn rename(&self, _from: &str, _to: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn remove(&self, _path: &str, _is_dir: bool) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn remove_with_progress(
+                &self,
+                path: &str,
+                _is_dir: bool,
+                on_deleted: DeleteProgressCallback,
+                cancel: CancellationToken,
+            ) -> anyhow::Result<()> {
+                if cancel.is_cancelled() {
+                    return Err(OperationCancelledError.into());
+                }
+                self.called.lock().unwrap().push(path.to_string());
+                let step = self.steps.lock().unwrap().remove(path);
+                match step {
+                    Some(MockStep::OkCount(n)) => {
+                        on_deleted(n);
+                        Ok(())
+                    }
+                    Some(MockStep::OkAndCancel(n)) => {
+                        on_deleted(n);
+                        cancel.cancel();
+                        Ok(())
+                    }
+                    Some(MockStep::Fail(msg)) => Err(anyhow::anyhow!("{msg}")),
+                    None => Ok(()),
+                }
+            }
+            async fn download_stream(
+                &self,
+                _remote_path: &str,
+                _writer: &mut (dyn AsyncWrite + Unpin + Send),
+                _progress: ProgressCallback,
+                _cancel: CancellationToken,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn upload_stream(
+                &self,
+                _reader: &mut (dyn AsyncRead + Unpin + Send),
+                _total_size: Option<u64>,
+                _remote_path: &str,
+                _progress: ProgressCallback,
+                _cancel: CancellationToken,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Case A: cancel mid-batch stops remaining targets immediately
+        let called_a = Arc::new(Mutex::new(Vec::new()));
+        let mut steps_a = std::collections::HashMap::new();
+        steps_a.insert("/a".to_string(), MockStep::OkAndCancel(2));
+        steps_a.insert("/b".to_string(), MockStep::OkCount(5));
+        steps_a.insert("/c".to_string(), MockStep::OkCount(5));
+        let backend_a: Arc<dyn StorageBackend> = Arc::new(ScriptedDeleteBackend {
+            steps: Mutex::new(steps_a),
+            called: called_a.clone(),
+        });
+        let progress_a = Arc::new(PaneDeleteProgress::new(3));
+        let cancel_a = CancellationToken::new();
+        let outcome_a = execute_batch_delete_targets(
+            backend_a,
+            vec![
+                ("/a".to_string(), true),
+                ("/b".to_string(), true),
+                ("/c".to_string(), false),
+            ],
+            progress_a.clone(),
+            cancel_a,
+        )
+        .await;
+        assert!(outcome_a.cancelled);
+        assert_eq!(outcome_a.deleted_items, 2);
+        assert_eq!(
+            progress_a
+                .completed_targets
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(*called_a.lock().unwrap(), vec!["/a".to_string()]);
+
+        // Case B: partial non-cancel failure continues to remaining targets
+        let called_b = Arc::new(Mutex::new(Vec::new()));
+        let mut steps_b = std::collections::HashMap::new();
+        steps_b.insert("/a".to_string(), MockStep::OkCount(1));
+        steps_b.insert("/b".to_string(), MockStep::Fail("AccessDenied"));
+        steps_b.insert("/c".to_string(), MockStep::OkCount(3));
+        let backend_b: Arc<dyn StorageBackend> = Arc::new(ScriptedDeleteBackend {
+            steps: Mutex::new(steps_b),
+            called: called_b.clone(),
+        });
+        let progress_b = Arc::new(PaneDeleteProgress::new(3));
+        let outcome_b = execute_batch_delete_targets(
+            backend_b,
+            vec![
+                ("/a".to_string(), false),
+                ("/b".to_string(), true),
+                ("/c".to_string(), true),
+            ],
+            progress_b.clone(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(!outcome_b.cancelled);
+        assert_eq!(outcome_b.deleted_items, 4);
+        assert_eq!(outcome_b.failed_targets, 1);
+        assert!(outcome_b
+            .first_err
+            .as_deref()
+            .is_some_and(|e| e.contains("AccessDenied")));
+        assert_eq!(
+            progress_b
+                .completed_targets
+                .load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+        assert_eq!(
+            *called_b.lock().unwrap(),
+            vec!["/a".to_string(), "/b".to_string(), "/c".to_string()]
         );
     }
 }

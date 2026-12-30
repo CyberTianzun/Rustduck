@@ -2118,6 +2118,94 @@ impl I18n {
         }
     }
 
+    pub fn deleting_in_progress(&self) -> &'static str {
+        if self.is_zh() { "正在删除…" } else { "Deleting…" }
+    }
+
+    pub fn deleting_in_progress_tooltip(&self) -> &'static str {
+        if self.is_zh() {
+            "正在删除中…"
+        } else {
+            "Deletion in progress…"
+        }
+    }
+
+    pub fn cancel_delete_tooltip(&self) -> &'static str {
+        if self.is_zh() {
+            "取消删除，已删除的项目无法恢复 (Esc)"
+        } else {
+            "Cancel deletion; already deleted items cannot be restored (Esc)"
+        }
+    }
+
+    pub fn deleted_count_fragment(&self, count: u64) -> String {
+        if self.is_zh() {
+            format!("已删 {count} 项")
+        } else {
+            format!("{count} deleted")
+        }
+    }
+
+    pub fn msg_deleting_items(&self, targets: usize) -> String {
+        if self.is_zh() {
+            format!("正在删除 {targets} 项…")
+        } else if targets == 1 {
+            "Deleting 1 item…".to_string()
+        } else {
+            format!("Deleting {targets} items…")
+        }
+    }
+
+    pub fn msg_delete_completed(&self, deleted: u64) -> String {
+        if self.is_zh() {
+            format!("删除完成（共 {deleted} 项）")
+        } else if deleted == 1 {
+            "Deletion completed (1 item)".to_string()
+        } else {
+            format!("Deletion completed ({deleted} items)")
+        }
+    }
+
+    pub fn msg_delete_cancelled(&self, deleted: u64) -> String {
+        if self.is_zh() {
+            if deleted > 0 {
+                format!("已取消删除（已删 {deleted} 项）")
+            } else {
+                "已取消删除".to_string()
+            }
+        } else if deleted > 0 {
+            if deleted == 1 {
+                "Deletion cancelled (1 item deleted)".to_string()
+            } else {
+                format!("Deletion cancelled ({deleted} items deleted)")
+            }
+        } else {
+            "Deletion cancelled".to_string()
+        }
+    }
+
+    pub fn msg_delete_failed(&self, deleted: u64, err: &str) -> String {
+        if self.is_zh() {
+            if deleted > 0 {
+                format!("删除失败（已删 {deleted} 项）: {err}")
+            } else {
+                format!("删除失败: {err}")
+            }
+        } else if deleted > 0 {
+            format!("Deletion failed ({deleted} deleted): {err}")
+        } else {
+            format!("Deletion failed: {err}")
+        }
+    }
+
+    pub fn msg_delete_already_in_progress(&self) -> String {
+        if self.is_zh() {
+            "当前面板正在执行删除操作，请等待完成或先取消".to_string()
+        } else {
+            "A deletion is already in progress in this pane; wait or cancel it first".to_string()
+        }
+    }
+
     pub fn msg_remote_dir_synced(&self) -> String {
         if self.is_zh() {
             "远程目录已同步".to_string()
@@ -3147,5 +3235,113 @@ mod tests {
         assert!(en
             .update_modal_ready_active_transfers_desc(version, count)
             .contains('3'));
+    }
+
+    #[test]
+    fn test_delete_progress_i18n_bilingual_and_error_classification() {
+        let zh = I18n::new(AppLanguage::ZhCn);
+        let en = I18n::new(AppLanguage::EnUs);
+
+        let static_pairs = [
+            ("deleting_in_progress", zh.deleting_in_progress(), en.deleting_in_progress()),
+            (
+                "deleting_in_progress_tooltip",
+                zh.deleting_in_progress_tooltip(),
+                en.deleting_in_progress_tooltip(),
+            ),
+            (
+                "cancel_delete_tooltip",
+                zh.cancel_delete_tooltip(),
+                en.cancel_delete_tooltip(),
+            ),
+        ];
+        for (name, z, e) in static_pairs {
+            assert!(!z.trim().is_empty(), "{name} zh must be non-empty");
+            assert!(!e.trim().is_empty(), "{name} en must be non-empty");
+            assert_ne!(z, e, "{name} must differ between zh and en");
+        }
+
+        let dynamic_pairs = [
+            (
+                "deleted_count_fragment",
+                zh.deleted_count_fragment(48),
+                en.deleted_count_fragment(48),
+                "48",
+            ),
+            (
+                "msg_deleting_items",
+                zh.msg_deleting_items(3),
+                en.msg_deleting_items(3),
+                "3",
+            ),
+            (
+                "msg_delete_completed",
+                zh.msg_delete_completed(12),
+                en.msg_delete_completed(12),
+                "12",
+            ),
+            (
+                "msg_delete_cancelled_some",
+                zh.msg_delete_cancelled(5),
+                en.msg_delete_cancelled(5),
+                "5",
+            ),
+            (
+                "msg_delete_failed_some",
+                zh.msg_delete_failed(5, "403 Forbidden"),
+                en.msg_delete_failed(5, "403 Forbidden"),
+                "403 Forbidden",
+            ),
+            (
+                "msg_delete_failed_zero",
+                zh.msg_delete_failed(0, "AccessDenied"),
+                en.msg_delete_failed(0, "AccessDenied"),
+                "AccessDenied",
+            ),
+        ];
+        for (name, z, e, token) in dynamic_pairs {
+            assert!(!z.trim().is_empty(), "{name} zh must be non-empty");
+            assert!(!e.trim().is_empty(), "{name} en must be non-empty");
+            assert_ne!(z, e, "{name} must differ between zh and en");
+            assert!(z.contains(token), "{name} zh `{z}` missing `{token}`");
+            assert!(e.contains(token), "{name} en `{e}` missing `{token}`");
+        }
+
+        assert_ne!(
+            zh.msg_delete_already_in_progress(),
+            en.msg_delete_already_in_progress()
+        );
+        assert_ne!(zh.msg_delete_cancelled(0), en.msg_delete_cancelled(0));
+
+        // Status pill error color classification
+        for msg in [
+            zh.msg_deleting_items(3),
+            en.msg_deleting_items(3),
+            zh.msg_delete_completed(12),
+            en.msg_delete_completed(12),
+            zh.msg_delete_cancelled(0),
+            en.msg_delete_cancelled(0),
+            zh.msg_delete_cancelled(5),
+            en.msg_delete_cancelled(5),
+            zh.msg_delete_already_in_progress(),
+            en.msg_delete_already_in_progress(),
+        ] {
+            assert!(
+                !crate::ui::workspace::is_error_status_message(&msg),
+                "non-error delete status must not be flagged as error: `{msg}`"
+            );
+        }
+
+        for err_msg in [
+            zh.msg_delete_failed(0, "403"),
+            en.msg_delete_failed(0, "403"),
+            zh.msg_delete_failed(5, "403"),
+            en.msg_delete_failed(5, "403"),
+        ] {
+            assert!(
+                crate::ui::workspace::is_error_status_message(&err_msg),
+                "delete failure status must be flagged as error: `{err_msg}`"
+            );
+        }
     }
 }
