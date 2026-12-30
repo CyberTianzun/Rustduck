@@ -2,11 +2,13 @@ use crate::models::{join_remote_path, normalize_remote_path, FileEntry, FileKind
 use crate::storage::proxy::{connect_tcp_via_proxy, resolve_proxy_for_connection, ProxyStream};
 use crate::storage::s3::encode_s3_key_path;
 use crate::storage::{
-    encode_userinfo_component, format_host_for_url, ProgressCallback, RemoteUrlKind, StorageBackend,
+    encode_userinfo_component, format_host_for_url, DeleteProgressCallback,
+    OperationCancelledError, ProgressCallback, RemoteUrlKind, StorageBackend,
 };
 use anyhow::{anyhow, Context};
 use chrono::NaiveDateTime;
 use rustls::pki_types::ServerName;
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
@@ -582,37 +584,96 @@ impl StorageBackend for FtpBackend {
     }
 
     async fn remove(&self, path: &str, is_dir: bool) -> anyhow::Result<()> {
+        self.remove_with_progress(path, is_dir, Arc::new(|_| {}), CancellationToken::new())
+            .await
+    }
+
+    async fn remove_with_progress(
+        &self,
+        path: &str,
+        is_dir: bool,
+        on_deleted: DeleteProgressCallback,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(OperationCancelledError.into());
+        }
         let norm = normalize_remote_path(path);
         if is_dir {
+            let mut visited_dirs: HashSet<String> = HashSet::new();
+            visited_dirs.insert(norm.clone());
             let mut stack = vec![(norm, false)];
             while let Some((cur_dir, listed)) = stack.pop() {
+                if cancel.is_cancelled() {
+                    return Err(OperationCancelledError.into());
+                }
                 if !listed {
                     stack.push((cur_dir.clone(), true));
-                    let children = self.list_dir(&cur_dir).await?;
+                    let children = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(OperationCancelledError.into()),
+                        res = self.list_dir(&cur_dir) => res?,
+                    };
                     for child in children {
+                        if cancel.is_cancelled() {
+                            return Err(OperationCancelledError.into());
+                        }
                         if child.kind.is_dir_like() {
-                            stack.push((child.path, false));
+                            let norm_child = normalize_remote_path(&child.path);
+                            if visited_dirs.insert(norm_child.clone()) {
+                                stack.push((norm_child, false));
+                            }
                         } else {
-                            self.remove(&child.path, false).await?;
+                            let child_norm = normalize_remote_path(&child.path);
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(OperationCancelledError.into()),
+                                res = async {
+                                    let mut control = self.connect_control().await?;
+                                    let (code, txt) = send_ftp_cmd(&mut control, &format!("DELE {child_norm}")).await?;
+                                    let _ = send_ftp_cmd(&mut control, "QUIT").await;
+                                    if code >= 400 {
+                                        return Err(anyhow!("FTP DELE {child_norm} failed: {}", txt.trim()));
+                                    }
+                                    Ok::<(), anyhow::Error>(())
+                                } => res?,
+                            };
+                            on_deleted(1);
                         }
                     }
                 } else {
-                    let mut control = self.connect_control().await?;
-                    let (code, txt) = send_ftp_cmd(&mut control, &format!("RMD {cur_dir}")).await?;
-                    let _ = send_ftp_cmd(&mut control, "QUIT").await;
-                    if code >= 400 {
-                        return Err(anyhow!("FTP RMD {cur_dir} failed: {}", txt.trim()));
-                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(OperationCancelledError.into()),
+                        res = async {
+                            let mut control = self.connect_control().await?;
+                            let (code, txt) = send_ftp_cmd(&mut control, &format!("RMD {cur_dir}")).await?;
+                            let _ = send_ftp_cmd(&mut control, "QUIT").await;
+                            if code >= 400 {
+                                return Err(anyhow!("FTP RMD {cur_dir} failed: {}", txt.trim()));
+                            }
+                            Ok::<(), anyhow::Error>(())
+                        } => res?,
+                    };
+                    on_deleted(1);
                 }
             }
             Ok(())
         } else {
-            let mut control = self.connect_control().await?;
-            let (code, txt) = send_ftp_cmd(&mut control, &format!("DELE {norm}")).await?;
-            let _ = send_ftp_cmd(&mut control, "QUIT").await;
-            if code >= 400 {
-                return Err(anyhow!("FTP DELE {norm} failed: {}", txt.trim()));
-            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(OperationCancelledError.into()),
+                res = async {
+                    let mut control = self.connect_control().await?;
+                    let (code, txt) = send_ftp_cmd(&mut control, &format!("DELE {norm}")).await?;
+                    let _ = send_ftp_cmd(&mut control, "QUIT").await;
+                    if code >= 400 {
+                        return Err(anyhow!("FTP DELE {norm} failed: {}", txt.trim()));
+                    }
+                    Ok::<(), anyhow::Error>(())
+                } => res?,
+            };
+            on_deleted(1);
             Ok(())
         }
     }
@@ -967,5 +1028,42 @@ mod tests {
                 .unwrap(),
             Some("ftp://[fe80::1]/index.html".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn test_ftp_remove_with_progress_respects_precancelled_token() {
+        use crate::storage::is_operation_cancelled;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let cfg = FtpConfig {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: "tester".to_string(),
+            use_tls: false,
+            ..FtpConfig::default()
+        };
+        let backend = FtpBackend::new(cfg, String::new()).unwrap();
+        let deleted = Arc::new(AtomicU64::new(0));
+        let deleted_cb = deleted.clone();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let started = std::time::Instant::now();
+        let err = backend
+            .remove_with_progress(
+                "/dir",
+                true,
+                Arc::new(move |n| {
+                    deleted_cb.fetch_add(n, Ordering::SeqCst);
+                }),
+                cancel,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(is_operation_cancelled(&err), "got: {err:#}");
+        assert_eq!(deleted.load(Ordering::SeqCst), 0);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
     }
 }

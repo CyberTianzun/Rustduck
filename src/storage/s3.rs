@@ -1,7 +1,10 @@
 use crate::models::{
     join_remote_path, normalize_remote_path, FileEntry, FileKind, S3AddressingStyle, S3Config,
 };
-use crate::storage::{ProgressCallback, RemoteUrlKind, StorageBackend, S3_PRESIGN_MAX_SECS};
+use crate::storage::{
+    DeleteProgressCallback, OperationCancelledError, ProgressCallback, RemoteUrlKind,
+    StorageBackend, S3_PRESIGN_MAX_SECS,
+};
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
@@ -12,6 +15,8 @@ use quick_xml::Reader;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, HOST};
 use reqwest::{Client, Method, Url};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -734,7 +739,15 @@ impl S3Backend {
         Ok(headers)
     }
 
-    async fn delete_single_object(&self, path: &str, is_dir: bool) -> anyhow::Result<()> {
+    async fn delete_single_object_cancellable(
+        &self,
+        path: &str,
+        is_dir: bool,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(OperationCancelledError.into());
+        }
         let (bucket, mut key) =
             resolve_bucket_and_object_key(self.config.bucket.as_deref(), path)?;
         if is_dir && !key.ends_with('/') {
@@ -748,7 +761,11 @@ impl S3Backend {
         )?;
         let empty_hash = hex::encode(Sha256::digest(b""));
         let headers = self.sign_request(&Method::DELETE, &url, &empty_hash, &[])?;
-        let resp = self.client.delete(url).headers(headers).send().await?;
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(OperationCancelledError.into()),
+            r = self.client.delete(url).headers(headers).send() => r?,
+        };
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -988,26 +1005,63 @@ impl StorageBackend for S3Backend {
     }
 
     async fn remove(&self, path: &str, is_dir: bool) -> anyhow::Result<()> {
+        self.remove_with_progress(path, is_dir, Arc::new(|_| {}), CancellationToken::new())
+            .await
+    }
+
+    async fn remove_with_progress(
+        &self,
+        path: &str,
+        is_dir: bool,
+        on_deleted: DeleteProgressCallback,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(OperationCancelledError.into());
+        }
         if is_dir {
-            let mut stack = vec![(normalize_remote_path(path), false)];
+            let root = normalize_remote_path(path);
+            let mut visited_dirs: HashSet<String> = HashSet::new();
+            visited_dirs.insert(root.clone());
+            let mut stack = vec![(root, false)];
             while let Some((cur_path, children_listed)) = stack.pop() {
+                if cancel.is_cancelled() {
+                    return Err(OperationCancelledError.into());
+                }
                 if !children_listed {
                     stack.push((cur_path.clone(), true));
-                    let children = self.list_dir(&cur_path).await?;
+                    let children = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(OperationCancelledError.into()),
+                        res = self.list_dir(&cur_path) => res?,
+                    };
                     for child in children {
+                        if cancel.is_cancelled() {
+                            return Err(OperationCancelledError.into());
+                        }
                         if child.kind.is_dir_like() {
-                            stack.push((child.path, false));
+                            let norm_child = normalize_remote_path(&child.path);
+                            if visited_dirs.insert(norm_child.clone()) {
+                                stack.push((norm_child, false));
+                            }
                         } else {
-                            self.delete_single_object(&child.path, false).await?;
+                            self.delete_single_object_cancellable(&child.path, false, &cancel)
+                                .await?;
+                            on_deleted(1);
                         }
                     }
                 } else {
-                    self.delete_single_object(&cur_path, true).await?;
+                    self.delete_single_object_cancellable(&cur_path, true, &cancel)
+                        .await?;
+                    on_deleted(1);
                 }
             }
             Ok(())
         } else {
-            self.delete_single_object(path, false).await
+            self.delete_single_object_cancellable(path, false, &cancel)
+                .await?;
+            on_deleted(1);
+            Ok(())
         }
     }
 
@@ -2050,5 +2104,227 @@ mod tests {
                 .unwrap(),
             Some("https://prod-bkt.s3.us-west-2.amazonaws.com/docs/a.txt".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn test_s3_remove_with_progress_counts_items_and_aborts_promptly_on_cancel() {
+        use crate::models::{S3AddressingStyle, S3Config, S3Preset};
+        use crate::storage::is_operation_cancelled;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let requests_clone = requests.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                requests_clone.lock().unwrap().push(first_line.clone());
+
+                if first_line.starts_with("GET ") {
+                    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+                    <ListBucketResult>
+                        <Prefix>docs/</Prefix>
+                        <Contents><Key>docs/a.txt</Key><Size>10</Size></Contents>
+                        <Contents><Key>docs/b.txt</Key><Size>10</Size></Contents>
+                        <Contents><Key>docs/c.txt</Key><Size>10</Size></Contents>
+                    </ListBucketResult>"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("DELETE /test-bkt/docs/b.txt ") {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                } else {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let cfg = S3Config {
+            preset: S3Preset::Minio,
+            endpoint: format!("http://{addr}"),
+            region: "us-east-1".to_string(),
+            access_key_id: "minioadmin".to_string(),
+            bucket: Some("test-bkt".to_string()),
+            initial_prefix: "/".to_string(),
+            addressing_style: S3AddressingStyle::PathStyle,
+            proxy_mode: crate::models::ConnectionProxyMode::Direct,
+            ..S3Config::default()
+        };
+        let backend = S3Backend::new(cfg, "miniosecret".to_string()).unwrap();
+
+        let deleted = Arc::new(AtomicU64::new(0));
+        let deleted_cb = deleted.clone();
+        let cancel = CancellationToken::new();
+        let cancel_on_first = cancel.clone();
+
+        let started = std::time::Instant::now();
+        let err = backend
+            .remove_with_progress(
+                "/docs",
+                true,
+                Arc::new(move |n| {
+                    let total = deleted_cb.fetch_add(n, Ordering::SeqCst) + n;
+                    if total == 1 {
+                        let c = cancel_on_first.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                            c.cancel();
+                        });
+                    }
+                }),
+                cancel,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            is_operation_cancelled(&err),
+            "expected OperationCancelledError, got: {err:#}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(800),
+            "expected prompt abort on cancel, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(deleted.load(Ordering::SeqCst), 1);
+        let recorded = requests.lock().unwrap().clone();
+        assert!(recorded
+            .iter()
+            .any(|r| r.starts_with("DELETE /test-bkt/docs/a.txt ")));
+        assert!(
+            !recorded
+                .iter()
+                .any(|r| r.starts_with("DELETE /test-bkt/docs/c.txt ")),
+            "c.txt must not be deleted after cancel: {recorded:?}"
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|r| r.starts_with("DELETE /test-bkt/docs/ ")),
+            "parent dir marker must not be deleted after cancel: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_s3_remove_with_progress_deduplicates_common_prefix_and_contents_dir() {
+        use crate::models::{S3AddressingStyle, S3Config, S3Preset};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let requests_clone = requests.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..10 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                requests_clone.lock().unwrap().push(first_line.clone());
+
+                if first_line.starts_with("GET ") && first_line.contains("prefix=docs%2Fsub%2F") {
+                    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+                    <ListBucketResult>
+                        <Prefix>docs/sub/</Prefix>
+                        <Contents><Key>docs/sub/f.txt</Key><Size>12</Size></Contents>
+                    </ListBucketResult>"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET ") {
+                    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+                    <ListBucketResult>
+                        <Prefix>docs/</Prefix>
+                        <CommonPrefixes><Prefix>docs/sub/</Prefix></CommonPrefixes>
+                        <Contents><Key>docs/sub/</Key><Size>0</Size></Contents>
+                    </ListBucketResult>"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let cfg = S3Config {
+            preset: S3Preset::Minio,
+            endpoint: format!("http://{addr}"),
+            region: "us-east-1".to_string(),
+            access_key_id: "minioadmin".to_string(),
+            bucket: Some("test-bkt".to_string()),
+            initial_prefix: "/".to_string(),
+            addressing_style: S3AddressingStyle::PathStyle,
+            proxy_mode: crate::models::ConnectionProxyMode::Direct,
+            ..S3Config::default()
+        };
+        let backend = S3Backend::new(cfg, "miniosecret".to_string()).unwrap();
+
+        let deleted = Arc::new(AtomicU64::new(0));
+        let deleted_cb = deleted.clone();
+        backend
+            .remove_with_progress(
+                "/docs",
+                true,
+                Arc::new(move |n| {
+                    deleted_cb.fetch_add(n, Ordering::SeqCst);
+                }),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let recorded = requests.lock().unwrap().clone();
+        let sub_list_count = recorded
+            .iter()
+            .filter(|r| r.starts_with("GET ") && r.contains("prefix=docs%2Fsub%2F"))
+            .count();
+        let sub_del_count = recorded
+            .iter()
+            .filter(|r| r.starts_with("DELETE /test-bkt/docs/sub/ "))
+            .count();
+        assert_eq!(sub_list_count, 1, "sub/ must only be listed once: {recorded:?}");
+        assert_eq!(sub_del_count, 1, "sub/ must only be deleted once: {recorded:?}");
+        assert_eq!(deleted.load(Ordering::SeqCst), 3);
     }
 }

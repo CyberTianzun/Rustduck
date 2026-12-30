@@ -2,13 +2,15 @@ use crate::models::{join_remote_path, normalize_remote_path, FileEntry, FileKind
 use crate::storage::proxy::{connect_tcp_via_proxy, resolve_proxy_for_connection};
 use crate::storage::s3::encode_s3_key_path;
 use crate::storage::{
-    encode_userinfo_component, format_host_for_url, ProgressCallback, RemoteUrlKind, StorageBackend,
+    encode_userinfo_component, format_host_for_url, DeleteProgressCallback,
+    OperationCancelledError, ProgressCallback, RemoteUrlKind, StorageBackend,
 };
 use anyhow::{anyhow, Context};
 use russh::client::{self, AuthResult, Config, Handle, Handler};
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
 use russh_sftp::client::error::Error as SftpClientError;
 use russh_sftp::client::SftpSession;
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -482,16 +484,41 @@ impl StorageBackend for SftpBackend {
     }
 
     async fn remove(&self, path: &str, is_dir: bool) -> anyhow::Result<()> {
+        self.remove_with_progress(path, is_dir, Arc::new(|_| {}), CancellationToken::new())
+            .await
+    }
+
+    async fn remove_with_progress(
+        &self,
+        path: &str,
+        is_dir: bool,
+        on_deleted: DeleteProgressCallback,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(OperationCancelledError.into());
+        }
         let norm = normalize_remote_path(path);
         if is_dir {
+            let mut visited_dirs: HashSet<String> = HashSet::new();
+            visited_dirs.insert(norm.clone());
             let mut stack = vec![(norm, false)];
             while let Some((cur_dir, children_listed)) = stack.pop() {
+                if cancel.is_cancelled() {
+                    return Err(OperationCancelledError.into());
+                }
                 if !children_listed {
                     stack.push((cur_dir.clone(), true));
                     let children = self.list_dir(&cur_dir).await?;
                     for child in children {
+                        if cancel.is_cancelled() {
+                            return Err(OperationCancelledError.into());
+                        }
                         if child.kind.is_dir_like() {
-                            stack.push((child.path, false));
+                            let norm_child = normalize_remote_path(&child.path);
+                            if visited_dirs.insert(norm_child.clone()) {
+                                stack.push((norm_child, false));
+                            }
                         } else {
                             let file_path = child.path;
                             self.run_sftp(|sftp| {
@@ -503,6 +530,7 @@ impl StorageBackend for SftpBackend {
                                 }
                             })
                             .await?;
+                            on_deleted(1);
                         }
                     }
                 } else {
@@ -515,6 +543,7 @@ impl StorageBackend for SftpBackend {
                         }
                     })
                     .await?;
+                    on_deleted(1);
                 }
             }
             Ok(())
@@ -527,7 +556,9 @@ impl StorageBackend for SftpBackend {
                         .with_context(|| format!("SFTP remove_file failed for {p}"))
                 }
             })
-            .await
+            .await?;
+            on_deleted(1);
+            Ok(())
         }
     }
 
@@ -891,5 +922,40 @@ mod tests {
                 .unwrap(),
             Some("sftp://ops%40team@[2001:db8::1]:2222/etc/nginx".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn test_sftp_remove_with_progress_respects_precancelled_token() {
+        use crate::storage::is_operation_cancelled;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let cfg = SftpConfig {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: "tester".to_string(),
+            ..SftpConfig::default()
+        };
+        let backend = SftpBackend::new(cfg, String::new()).unwrap();
+        let deleted = Arc::new(AtomicU64::new(0));
+        let deleted_cb = deleted.clone();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let started = std::time::Instant::now();
+        let err = backend
+            .remove_with_progress(
+                "/dir",
+                true,
+                Arc::new(move |n| {
+                    deleted_cb.fetch_add(n, Ordering::SeqCst);
+                }),
+                cancel,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(is_operation_cancelled(&err), "got: {err:#}");
+        assert_eq!(deleted.load(Ordering::SeqCst), 0);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
     }
 }

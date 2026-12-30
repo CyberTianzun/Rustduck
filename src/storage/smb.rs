@@ -1,6 +1,9 @@
 use crate::models::{join_remote_path, normalize_remote_path, FileEntry, FileKind, SmbConfig};
 use crate::storage::s3::encode_s3_key_path;
-use crate::storage::{format_host_for_url, ProgressCallback, RemoteUrlKind, StorageBackend};
+use crate::storage::{
+    format_host_for_url, DeleteProgressCallback, OperationCancelledError, ProgressCallback,
+    RemoteUrlKind, StorageBackend,
+};
 use anyhow::{anyhow, Context};
 use futures::StreamExt;
 use smb::{
@@ -8,6 +11,7 @@ use smb::{
     FileAttributes, FileCreateArgs, FileDirectoryInformation, FileDispositionInformation,
     FileRenameInformation, Resource, UncPath,
 };
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -299,27 +303,60 @@ impl StorageBackend for SmbBackend {
     }
 
     async fn remove(&self, path: &str, is_dir: bool) -> anyhow::Result<()> {
+        self.remove_with_progress(path, is_dir, Arc::new(|_| {}), CancellationToken::new())
+            .await
+    }
+
+    async fn remove_with_progress(
+        &self,
+        path: &str,
+        is_dir: bool,
+        on_deleted: DeleteProgressCallback,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(OperationCancelledError.into());
+        }
         let _ = self.ensure_share_connected().await?;
+        if cancel.is_cancelled() {
+            return Err(OperationCancelledError.into());
+        }
         if is_dir {
-            let mut stack = vec![(normalize_remote_path(path), false)];
+            let root = normalize_remote_path(path);
+            let mut visited_dirs: HashSet<String> = HashSet::new();
+            visited_dirs.insert(root.clone());
+            let mut stack = vec![(root, false)];
             while let Some((cur_dir, children_listed)) = stack.pop() {
+                if cancel.is_cancelled() {
+                    return Err(OperationCancelledError.into());
+                }
                 if !children_listed {
                     stack.push((cur_dir.clone(), true));
                     let children = self.list_dir(&cur_dir).await?;
                     for child in children {
+                        if cancel.is_cancelled() {
+                            return Err(OperationCancelledError.into());
+                        }
                         if child.kind.is_dir_like() {
-                            stack.push((child.path, false));
+                            let norm_child = normalize_remote_path(&child.path);
+                            if visited_dirs.insert(norm_child.clone()) {
+                                stack.push((norm_child, false));
+                            }
                         } else {
                             self.remove_single_smb_item(&child.path, false).await?;
+                            on_deleted(1);
                         }
                     }
                 } else {
                     self.remove_single_smb_item(&cur_dir, true).await?;
+                    on_deleted(1);
                 }
             }
             Ok(())
         } else {
-            self.remove_single_smb_item(path, false).await
+            self.remove_single_smb_item(path, false).await?;
+            on_deleted(1);
+            Ok(())
         }
     }
 
@@ -515,5 +552,41 @@ mod tests {
                 .unwrap(),
             Some("smb://[fd00::5]:1445/public".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn test_smb_remove_with_progress_respects_precancelled_token() {
+        use crate::storage::is_operation_cancelled;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let cfg = SmbConfig {
+            server: "127.0.0.1".to_string(),
+            port: 1,
+            share: "public".to_string(),
+            ..SmbConfig::default()
+        };
+        let backend = SmbBackend::new(cfg, String::new()).unwrap();
+        let deleted = Arc::new(AtomicU64::new(0));
+        let deleted_cb = deleted.clone();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let started = std::time::Instant::now();
+        let err = backend
+            .remove_with_progress(
+                "/dir",
+                true,
+                Arc::new(move |n| {
+                    deleted_cb.fetch_add(n, Ordering::SeqCst);
+                }),
+                cancel,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(is_operation_cancelled(&err), "got: {err:#}");
+        assert_eq!(deleted.load(Ordering::SeqCst), 0);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
     }
 }
