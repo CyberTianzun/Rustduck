@@ -9,20 +9,58 @@ use std::time::UNIX_EPOCH;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_name_surrogate_reparse_tag(tag: u32) -> bool {
+    // WinNT IsReparseTagNameSurrogate(tag): bit 29 (0x2000_0000) is set for
+    // symlinks (0xA000_000C) and mount points / junctions (0xA000_0003), and
+    // clear for cloud files (0x9000_001A), WOF (0x8000_0017), Dedup, etc.
+    (tag & 0x2000_0000) != 0
+}
+
+#[cfg(windows)]
+fn read_windows_reparse_tag(path: &Path) -> std::io::Result<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    use windows::core::PCWSTR;
+
+    // FindFirstFileW fails on trailing path separators except drive roots (e.g. `C:\`).
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    while wide.len() > 3 && matches!(wide.last().copied(), Some(0x005C | 0x002F)) {
+        wide.pop();
+    }
+    wide.push(0);
+
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut data) }
+        .map_err(|e| std::io::Error::other(format!("FindFirstFileW failed: {e}")))?;
+    let _ = unsafe { FindClose(handle) };
+    Ok(data.dwReserved0)
+}
+
+async fn is_name_surrogate_link(path: &Path, meta: &std::fs::Metadata) -> anyhow::Result<bool> {
     if meta.file_type().is_symlink() {
-        return true;
+        return Ok(true);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            let owned = path.to_path_buf();
+            let tag = tokio::task::spawn_blocking(move || read_windows_reparse_tag(&owned))
+                .await
+                .map_err(|e| anyhow!("Reparse tag inspection task failed: {e}"))?
+                .with_context(|| {
+                    format!(
+                        "Failed to inspect Windows reparse tag for {}",
+                        path.display()
+                    )
+                })?;
+            return Ok(is_name_surrogate_reparse_tag(tag));
+        }
     }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    let _ = path;
+    Ok(false)
 }
 
 async fn remove_symlink_or_reparse_point(
@@ -177,13 +215,13 @@ impl StorageBackend for LocalFileSystem {
             .await
             .with_context(|| format!("Failed to inspect local path: {path}"))?;
 
-        if is_symlink_or_reparse_point(&root_meta) {
+        if is_name_surrogate_link(&root_path, &root_meta).await? {
             remove_symlink_or_reparse_point(&root_path, &root_meta).await?;
             on_deleted(1);
             return Ok(());
         }
 
-        if !is_dir && !root_meta.is_dir() {
+        if !is_dir {
             tokio::fs::remove_file(&root_path)
                 .await
                 .with_context(|| format!("Failed to remove file: {path}"))?;
@@ -212,7 +250,7 @@ impl StorageBackend for LocalFileSystem {
                         tokio::fs::symlink_metadata(&child_path).await.with_context(|| {
                             format!("Failed to inspect path: {}", child_path.display())
                         })?;
-                    if is_symlink_or_reparse_point(&child_meta) {
+                    if is_name_surrogate_link(&child_path, &child_meta).await? {
                         remove_symlink_or_reparse_point(&child_path, &child_meta).await?;
                         on_deleted(1);
                     } else if child_meta.is_dir() {
@@ -470,5 +508,72 @@ mod tests {
             "file inside symlink/junction target MUST NOT be deleted!"
         );
         assert_eq!(deleted.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_is_name_surrogate_reparse_tag_distinguishes_symlinks_junctions_from_cloud_files() {
+        // Name-surrogate tags MUST be treated as non-traversable links
+        assert!(is_name_surrogate_reparse_tag(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+        assert!(is_name_surrogate_reparse_tag(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT (junction)
+
+        // Non-surrogate reparse tags (OneDrive Cloud Files, WOF, Dedup) MUST be traversed normally
+        assert!(!is_name_surrogate_reparse_tag(0x9000_001A)); // IO_REPARSE_TAG_CLOUD
+        assert!(!is_name_surrogate_reparse_tag(0x9000_101A)); // IO_REPARSE_TAG_CLOUD_1
+        assert!(!is_name_surrogate_reparse_tag(0x8000_0017)); // IO_REPARSE_TAG_WOF
+        assert!(!is_name_surrogate_reparse_tag(0x8000_0013)); // IO_REPARSE_TAG_DEDUP
+
+        #[cfg(windows)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let external = dir.path().join("external");
+            let link = dir.path().join("junction_link");
+            std::fs::create_dir_all(&external).unwrap();
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &external.to_string_lossy(),
+                ])
+                .status()
+                .expect("failed to invoke mklink /J");
+            assert!(status.success(), "mklink /J failed");
+
+            let tag = read_windows_reparse_tag(&link).unwrap();
+            assert_eq!(tag, 0xA000_0003, "expected IO_REPARSE_TAG_MOUNT_POINT");
+            assert!(is_name_surrogate_reparse_tag(tag));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_remove_with_progress_rejects_directory_when_is_dir_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real_dir");
+        let nested = target.join("nested.txt");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(&nested, b"do not wipe").unwrap();
+
+        let fs = LocalFileSystem::new();
+        let deleted = Arc::new(AtomicU64::new(0));
+        let deleted_cb = deleted.clone();
+
+        let res = fs
+            .remove_with_progress(
+                &target.to_string_lossy(),
+                false,
+                Arc::new(move |n| {
+                    deleted_cb.fetch_add(n, Ordering::SeqCst);
+                }),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(
+            res.is_err(),
+            "remove_with_progress(dir, is_dir=false) must refuse to recursively delete a directory"
+        );
+        assert_eq!(deleted.load(Ordering::SeqCst), 0);
+        assert!(nested.exists(), "nested file must remain intact");
     }
 }

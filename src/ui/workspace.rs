@@ -1198,6 +1198,20 @@ pub fn should_reconcile_trailing_cancelled_delete(
     cancelled_snapshot != CANCELLED_SNAPSHOT_UNSET && final_deleted > cancelled_snapshot
 }
 
+pub fn is_same_remote_backend(
+    current: Option<&Arc<dyn StorageBackend>>,
+    origin: Option<&std::sync::Weak<dyn StorageBackend>>,
+) -> bool {
+    let Some(origin_weak) = origin else {
+        return true;
+    };
+    current.is_some_and(|cur| {
+        origin_weak
+            .upgrade()
+            .is_some_and(|orig| Arc::ptr_eq(cur, &orig))
+    })
+}
+
 pub async fn execute_batch_delete_targets(
     backend: Arc<dyn StorageBackend>,
     targets: Vec<(String, bool)>,
@@ -3231,6 +3245,7 @@ impl RustduckWorkspace {
                                 tab.connected_protocol = Some(protocol_kind);
                                 tab.remote_backend = Some(backend);
                                 tab.remote_listing = None;
+                                tab.remote_delete = None;
                                 tab.remote_shown_path = resolved_path.clone();
                                 tab.remote_path = resolved_path.clone();
                                 tab.remote_path_input.update(cx, |s, cx| {
@@ -4397,6 +4412,7 @@ impl RustduckWorkspace {
         cx.notify();
 
         let tab_id = self.tabs[tab_idx].id;
+        let origin_remote_backend = (!is_local).then(|| Arc::downgrade(&backend));
         let progress_for_task = Arc::clone(&progress);
         let (tx, rx) = futures::channel::oneshot::channel();
         tokio_runtime().spawn(async move {
@@ -4410,6 +4426,12 @@ impl RustduckWorkspace {
                 let _ = this.update(cx, |ws, cx| {
                     let t = i18n();
                     if let Some(idx) = ws.tabs.iter().position(|tab| tab.id == tab_id) {
+                        if !is_same_remote_backend(
+                            ws.tabs[idx].remote_backend.as_ref(),
+                            origin_remote_backend.as_ref(),
+                        ) {
+                            return;
+                        }
                         if ws.tabs[idx].finish_delete(is_local, generation) {
                             ws.tabs[idx].status_message = Some(if let Some(err) = outcome.first_err
                             {
@@ -6783,6 +6805,55 @@ mod tests {
                 && dual_pane_src.contains("accent_red()")
                 && dual_pane_src.contains("cancel_pane_delete"),
             "dual_pane_view.rs must render PaneActivityKind::Deleting with accent_red() and cancel_pane_delete"
+        );
+    }
+
+    #[test]
+    fn test_reconnect_completion_and_stale_backend_delete_guard() {
+        let backend_a: Arc<dyn StorageBackend> = Arc::new(LocalFileSystem::new());
+        let backend_b: Arc<dyn StorageBackend> = Arc::new(LocalFileSystem::new());
+        let weak_a = Arc::downgrade(&backend_a);
+
+        // Local delete (origin = None) always matches
+        assert!(is_same_remote_backend(None, None));
+        assert!(is_same_remote_backend(Some(&backend_a), None));
+
+        // Same live remote backend matches
+        assert!(is_same_remote_backend(Some(&backend_a), Some(&weak_a)));
+
+        // Disconnected or replaced backend does NOT match
+        assert!(!is_same_remote_backend(None, Some(&weak_a)));
+        assert!(!is_same_remote_backend(Some(&backend_b), Some(&weak_a)));
+
+        // Dropped origin backend does NOT match
+        drop(backend_a);
+        assert!(!is_same_remote_backend(Some(&backend_b), Some(&weak_a)));
+
+        let prod_src = include_str!("workspace.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source before #[cfg(test)]");
+
+        // reconnect_remote_session must clear remote_delete both at entry AND on completion
+        let reconnect_src = prod_src
+            .split("pub fn reconnect_remote_session(")
+            .nth(1)
+            .and_then(|s| s.split("pub fn dismiss_remote_error_banner(").next())
+            .expect("reconnect_remote_session body");
+        assert!(
+            reconnect_src.matches("remote_delete = None").count() >= 2,
+            "reconnect_remote_session must clear remote_delete both on start and on completion"
+        );
+
+        // delete_entries completion must guard against replaced/disconnected remote backend
+        let delete_src = prod_src
+            .split("pub fn delete_entries(")
+            .nth(1)
+            .and_then(|s| s.split("pub fn enqueue_file_transfer(").next())
+            .expect("delete_entries body");
+        assert!(
+            delete_src.contains("is_same_remote_backend"),
+            "delete_entries completion must verify is_same_remote_backend before mutating tab state"
         );
     }
 }
