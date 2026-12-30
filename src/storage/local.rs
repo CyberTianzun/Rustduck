@@ -1,10 +1,60 @@
 use crate::models::{FileEntry, FileKind};
-use crate::storage::{ProgressCallback, StorageBackend};
+use crate::storage::{
+    DeleteProgressCallback, OperationCancelledError, ProgressCallback, StorageBackend,
+};
 use anyhow::{anyhow, Context};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
+
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+async fn remove_symlink_or_reparse_point(
+    path: &Path,
+    meta: &std::fs::Metadata,
+) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        if meta.is_dir() {
+            return tokio::fs::remove_dir(path)
+                .await
+                .with_context(|| format!("Failed to remove directory symlink: {}", path.display()));
+        }
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                tokio::fs::remove_dir(path).await.with_context(|| {
+                    format!("Failed to remove symlink: {}", path.display())
+                })
+            }
+            Err(err) => Err(err)
+                .with_context(|| format!("Failed to remove symlink: {}", path.display())),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        tokio::fs::remove_file(path)
+            .await
+            .with_context(|| format!("Failed to remove symlink: {}", path.display()))
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct LocalFileSystem;
@@ -108,15 +158,80 @@ impl StorageBackend for LocalFileSystem {
     }
 
     async fn remove(&self, path: &str, is_dir: bool) -> anyhow::Result<()> {
-        if is_dir {
-            tokio::fs::remove_dir_all(path)
-                .await
-                .with_context(|| format!("Failed to remove directory: {path}"))
-        } else {
-            tokio::fs::remove_file(path)
-                .await
-                .with_context(|| format!("Failed to remove file: {path}"))
+        self.remove_with_progress(path, is_dir, Arc::new(|_| {}), CancellationToken::new())
+            .await
+    }
+
+    async fn remove_with_progress(
+        &self,
+        path: &str,
+        is_dir: bool,
+        on_deleted: DeleteProgressCallback,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(OperationCancelledError.into());
         }
+        let root_path = PathBuf::from(path);
+        let root_meta = tokio::fs::symlink_metadata(&root_path)
+            .await
+            .with_context(|| format!("Failed to inspect local path: {path}"))?;
+
+        if is_symlink_or_reparse_point(&root_meta) {
+            remove_symlink_or_reparse_point(&root_path, &root_meta).await?;
+            on_deleted(1);
+            return Ok(());
+        }
+
+        if !is_dir && !root_meta.is_dir() {
+            tokio::fs::remove_file(&root_path)
+                .await
+                .with_context(|| format!("Failed to remove file: {path}"))?;
+            on_deleted(1);
+            return Ok(());
+        }
+
+        let mut stack: Vec<(PathBuf, bool)> = vec![(root_path, false)];
+        while let Some((cur_dir, listed)) = stack.pop() {
+            if cancel.is_cancelled() {
+                return Err(OperationCancelledError.into());
+            }
+            if !listed {
+                stack.push((cur_dir.clone(), true));
+                let mut reader = tokio::fs::read_dir(&cur_dir)
+                    .await
+                    .with_context(|| format!("Failed to read directory: {}", cur_dir.display()))?;
+                while let Some(entry) = reader.next_entry().await.with_context(|| {
+                    format!("Failed to iterate directory: {}", cur_dir.display())
+                })? {
+                    if cancel.is_cancelled() {
+                        return Err(OperationCancelledError.into());
+                    }
+                    let child_path = entry.path();
+                    let child_meta =
+                        tokio::fs::symlink_metadata(&child_path).await.with_context(|| {
+                            format!("Failed to inspect path: {}", child_path.display())
+                        })?;
+                    if is_symlink_or_reparse_point(&child_meta) {
+                        remove_symlink_or_reparse_point(&child_path, &child_meta).await?;
+                        on_deleted(1);
+                    } else if child_meta.is_dir() {
+                        stack.push((child_path, false));
+                    } else {
+                        tokio::fs::remove_file(&child_path).await.with_context(|| {
+                            format!("Failed to remove file: {}", child_path.display())
+                        })?;
+                        on_deleted(1);
+                    }
+                }
+            } else {
+                tokio::fs::remove_dir(&cur_dir).await.with_context(|| {
+                    format!("Failed to remove directory: {}", cur_dir.display())
+                })?;
+                on_deleted(1);
+            }
+        }
+        Ok(())
     }
 
     async fn download_stream(
@@ -235,5 +350,125 @@ mod tests {
             .download_stream(&file_path, &mut sink, Arc::new(|_| {}), cancel)
             .await;
         assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_local_remove_with_progress_counts_nested_files_and_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let sub = target.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), b"a").unwrap();
+        std::fs::write(sub.join("b.txt"), b"b").unwrap();
+        std::fs::write(target.join("c.txt"), b"c").unwrap();
+
+        let fs = LocalFileSystem::new();
+        let deleted = Arc::new(AtomicU64::new(0));
+        let deleted_cb = deleted.clone();
+
+        fs.remove_with_progress(
+            &target.to_string_lossy(),
+            true,
+            Arc::new(move |n| {
+                deleted_cb.fetch_add(n, Ordering::SeqCst);
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(!target.exists(), "target directory should be removed");
+        assert_eq!(deleted.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn test_local_remove_with_progress_stops_midway_on_cancel() {
+        use crate::storage::is_operation_cancelled;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("f1.txt"), b"1").unwrap();
+        std::fs::write(target.join("f2.txt"), b"2").unwrap();
+        std::fs::write(target.join("f3.txt"), b"3").unwrap();
+
+        let fs = LocalFileSystem::new();
+        let deleted = Arc::new(AtomicU64::new(0));
+        let deleted_cb = deleted.clone();
+        let cancel = CancellationToken::new();
+        let cancel_cb = cancel.clone();
+
+        let err = fs
+            .remove_with_progress(
+                &target.to_string_lossy(),
+                true,
+                Arc::new(move |n| {
+                    deleted_cb.fetch_add(n, Ordering::SeqCst);
+                    cancel_cb.cancel();
+                }),
+                cancel,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(is_operation_cancelled(&err), "expected cancel err, got: {err:#}");
+        assert_eq!(deleted.load(Ordering::SeqCst), 1);
+        assert!(target.exists(), "target dir should still exist after mid-way cancel");
+        let remaining = std::fs::read_dir(&target).unwrap().count();
+        assert_eq!(remaining, 2, "two sibling files must remain untouched");
+    }
+
+    #[tokio::test]
+    async fn test_local_remove_with_progress_does_not_follow_directory_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = dir.path().join("external");
+        let keep_file = external.join("keep.txt");
+        let target = dir.path().join("target");
+        let link = target.join("link_to_external");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(&keep_file, b"important").unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&external, &link).is_err() {
+                let status = std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &link.to_string_lossy(),
+                        &external.to_string_lossy(),
+                    ])
+                    .status()
+                    .expect("failed to invoke mklink /J");
+                assert!(status.success(), "mklink /J failed with status {status}");
+            }
+        }
+
+        let fs = LocalFileSystem::new();
+        let deleted = Arc::new(AtomicU64::new(0));
+        let deleted_cb = deleted.clone();
+
+        fs.remove_with_progress(
+            &target.to_string_lossy(),
+            true,
+            Arc::new(move |n| {
+                deleted_cb.fetch_add(n, Ordering::SeqCst);
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(!target.exists(), "target directory should be removed");
+        assert!(
+            keep_file.exists(),
+            "file inside symlink/junction target MUST NOT be deleted!"
+        );
+        assert_eq!(deleted.load(Ordering::SeqCst), 2);
     }
 }
